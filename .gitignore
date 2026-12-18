@@ -1,3 +1,22 @@
-/target
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Model weights
 *.gguf
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+
+# OS
 .DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment / logs
+.env
+.env.local
+*.log
