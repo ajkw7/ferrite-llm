@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ferrite-gguf",
+    "crates/ferrite-kv",
+    "crates/ferrite-core",
+    "crates/ferrite-grammar",
+    "crates/ferrite-engine",
+    "crates/ferrite-server",
+    "crates/ferrite-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+half = "2"
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+wgpu = "27"
+axum = "0.8"
+
+ferrite-gguf = { path = "crates/ferrite-gguf" }
+ferrite-kv = { path = "crates/ferrite-kv" }
+ferrite-core = { path = "crates/ferrite-core" }
+ferrite-grammar = { path = "crates/ferrite-grammar" }
+ferrite-engine = { path = "crates/ferrite-engine" }
+
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

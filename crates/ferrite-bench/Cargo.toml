@@ -1,0 +1,21 @@
+[package]
+name = "ferrite-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ferrite-bench"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-engine.workspace = true
+ferrite-gguf.workspace = true
+ferrite-grammar.workspace = true
+ferrite-kv.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

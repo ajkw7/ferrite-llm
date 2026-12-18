@@ -1,0 +1,412 @@
+#![forbid(unsafe_code)]
+
+use std::time::Instant;
+
+use ferrite_core::{
+    ComputeBackend, LlamaModel, matvec_quantized, quantize_q4_0, quantize_q8_0,
+};
+use ferrite_engine::{
+    MetricsRegistry, SamplingParams, Scheduler, SchedulerConfig, Sequence, StreamEvent,
+    speculative_generate,
+};
+use ferrite_gguf::{
+    GgmlType, GgufFile, SyntheticModelConfig, Tokenizer, build_synthetic_llama_gguf,
+};
+use ferrite_grammar::{GrammarMasker, JsonConstraint, JsonFsm, SchemaNode};
+use ferrite_kv::{BlockTable, ContiguousKvBaseline, KvCacheConfig, KvDtype, PagedKvCache};
+use tokio::sync::mpsc;
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn bench_matmul() {
+    println!("## 1. Quantized Matmul Microbenchmark (Scalar vs AVX2+FMA)");
+    println!("| Format | Shape (rows x cols) | Scalar (ms) | AVX2 (ms) | Speedup | Bandwidth (GB/s) |");
+    println!("| --- | --- | ---: | ---: | ---: | ---: |");
+
+    let shapes = [(1024usize, 1024usize), (2048, 2048), (2048, 5632)];
+    let iters = 8usize;
+
+    for (rows, cols) in shapes {
+        let w_f32: Vec<f32> = (0..(rows * cols))
+            .map(|i| ((i as f32) * 0.007).sin() * 0.5)
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.013).cos()).collect();
+        let mut out = vec![0.0f32; rows];
+
+        for (label, ty, encoded) in [
+            ("Q8_0", GgmlType::Q8_0, quantize_q8_0(&w_f32)),
+            ("Q4_0", GgmlType::Q4_0, quantize_q4_0(&w_f32)),
+        ] {
+            // Warmup
+            matvec_quantized(&encoded, ty, rows, cols, &x, &mut out, ComputeBackend::Scalar, 1);
+            matvec_quantized(&encoded, ty, rows, cols, &x, &mut out, ComputeBackend::Avx2, 1);
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                matvec_quantized(&encoded, ty, rows, cols, &x, &mut out, ComputeBackend::Scalar, 1);
+            }
+            let scalar_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                matvec_quantized(&encoded, ty, rows, cols, &x, &mut out, ComputeBackend::Avx2, 1);
+            }
+            let avx_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let speedup = scalar_ms / avx_ms.max(1e-9);
+            let bytes = (encoded.len() + x.len() * 4 + out.len() * 4) as f64;
+            let gbps = bytes / (avx_ms / 1000.0) / 1e9;
+
+            println!(
+                "| {label} | {rows} x {cols} | {scalar_ms:.3} | {avx_ms:.3} | {speedup:.2}x | {gbps:.2} |"
+            );
+        }
+    }
+    println!();
+}
+
+fn bench_scheduler() -> Result<(), Box<dyn std::error::Error>> {
+    println!("## 2. Continuous Batching + Chunked Prefill vs Sequential Baseline");
+    println!("| Mode | Concurrency | Total (ms) | Throughput (tok/s) | TTFT p50 (ms) | TTFT p99 (ms) | E2E p99 (ms) |");
+    println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+
+    let bytes = build_synthetic_llama_gguf(&SyntheticModelConfig::tiny(GgmlType::Q8_0))?;
+    let gguf = GgufFile::from_bytes(bytes)?;
+    let tok = Tokenizer::from_gguf(&gguf)?;
+    let model = LlamaModel::from_gguf(gguf, ComputeBackend::Auto, 2)?;
+    let mc = model.config();
+
+    for concurrency in [4usize, 8, 16] {
+        for (mode_name, chunked, max_seqs, max_batch_tokens) in [
+            ("Sequential (max_seqs=1)", false, 1usize, 512usize),
+            ("Continuous + Chunked", true, concurrency, 64usize),
+        ] {
+            let kv_cfg = KvCacheConfig {
+                n_layers: mc.n_layers,
+                n_kv_heads: mc.n_kv_heads,
+                head_dim: mc.head_dim,
+                block_size: 8,
+                num_blocks: 256,
+                dtype: KvDtype::F16,
+                enable_prefix_cache: false,
+            };
+            let sched_cfg = SchedulerConfig {
+                max_num_seqs: max_seqs,
+                max_num_batched_tokens: max_batch_tokens,
+                prefill_chunk_size: 16,
+                enable_chunked_prefill: chunked,
+                enable_prefix_cache: false,
+            };
+            let mut sched = Scheduler::new(sched_cfg, PagedKvCache::new(kv_cfg));
+            let metrics = MetricsRegistry::new();
+            let mut rxs = Vec::with_capacity(concurrency);
+
+            let t0 = Instant::now();
+            for i in 0..concurrency {
+                let prompt_len = if i % 2 == 0 { 96 } else { 24 };
+                let prompt: Vec<u32> = (0..prompt_len).map(|j| ((i * 7 + j * 3) % 80 + 3) as u32).collect();
+                let (tx, rx) = mpsc::unbounded_channel();
+                sched.add_request(
+                    Sequence::new(
+                        format!("req-{i}"),
+                        prompt,
+                        SamplingParams {
+                            max_tokens: 16,
+                            temperature: 0.0,
+                            ..Default::default()
+                        },
+                        tx,
+                    ),
+                    &metrics,
+                );
+                rxs.push(rx);
+            }
+
+            while sched.has_pending() {
+                sched.step(&model, &tok, &metrics)?;
+            }
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut ttfts = Vec::new();
+            let mut e2es = Vec::new();
+            let mut gen_tokens = 0usize;
+            for mut rx in rxs {
+                while let Ok(ev) = rx.try_recv() {
+                    if let StreamEvent::Done {
+                        completion_tokens,
+                        ttft_ms,
+                        total_ms: req_ms,
+                        ..
+                    } = ev
+                    {
+                        gen_tokens += completion_tokens;
+                        ttfts.push(ttft_ms);
+                        e2es.push(req_ms);
+                    }
+                }
+            }
+            ttfts.sort_by(|a, b| a.total_cmp(b));
+            e2es.sort_by(|a, b| a.total_cmp(b));
+            let tok_s = gen_tokens as f64 / (total_ms / 1000.0).max(1e-9);
+
+            println!(
+                "| {mode_name} | {concurrency} | {total_ms:.1} | {tok_s:.1} | {:.1} | {:.1} | {:.1} |",
+                percentile(&ttfts, 0.50),
+                percentile(&ttfts, 0.99),
+                percentile(&e2es, 0.99),
+            );
+        }
+    }
+    println!();
+    Ok(())
+}
+
+fn bench_kv_memory() -> Result<(), Box<dyn std::error::Error>> {
+    println!("## 3. Paged KV-Cache vs Static Contiguous KV Allocation");
+    println!("32 concurrent variable-length sequences (lengths 16..512, `max_seq_len = 512`, `block_size = 16`, F16):");
+    println!();
+    println!("| Allocator | Allocated Slots | Used Tokens | Utilization | Internal Frag. | Allocated Bytes |");
+    println!("| --- | ---: | ---: | ---: | ---: | ---: |");
+
+    let n_layers = 12;
+    let n_kv_heads = 4;
+    let head_dim = 64;
+    let max_seq_len = 512;
+    let block_size = 16;
+
+    let mut contig = ContiguousKvBaseline::new(n_layers, n_kv_heads, head_dim, max_seq_len, KvDtype::F16);
+    let mut paged = PagedKvCache::new(KvCacheConfig {
+        n_layers,
+        n_kv_heads,
+        head_dim,
+        block_size,
+        num_blocks: 1024,
+        dtype: KvDtype::F16,
+        enable_prefix_cache: false,
+    });
+    let mut tables = Vec::new();
+    let lengths: Vec<usize> = (0..32)
+        .map(|i| {
+            let v = [18, 24, 35, 48, 64, 72, 95, 128, 160, 210, 300, 512][i % 12];
+            v as usize
+        })
+        .collect();
+
+    for &len in &lengths {
+        contig.admit_sequence(len);
+        let mut t = BlockTable::new();
+        paged.ensure_capacity(&mut t, len)?;
+        tables.push(t);
+    }
+
+    let pstats = paged.stats();
+    println!(
+        "| Static Contiguous | {} | {} | {:.1}% | {:.1}% | {} KB |",
+        contig.allocated_slots(),
+        contig.used_tokens(),
+        contig.utilization_ratio() * 100.0,
+        contig.internal_fragmentation_ratio() * 100.0,
+        contig.bytes_allocated() / 1024,
+    );
+    println!(
+        "| Paged KV-Cache | {} | {} | {:.1}% | {:.1}% | {} KB |",
+        pstats.allocated_slots,
+        pstats.active_tokens,
+        pstats.utilization_ratio * 100.0,
+        pstats.internal_fragmentation_ratio * 100.0,
+        pstats.bytes_allocated / 1024,
+    );
+
+    let budget_bytes = pstats.bytes_allocated;
+    let contig_max = contig.max_concurrent_in_budget(budget_bytes);
+    println!();
+    println!(
+        "- Under a `{} KB` KV memory budget, static contiguous allocation supports **{contig_max}** worst-case sequences while paged allocation holds all **32** active sequences simultaneously.",
+        budget_bytes / 1024
+    );
+
+    for mut t in tables {
+        paged.free_table(&mut t);
+    }
+    println!();
+    Ok(())
+}
+
+fn bench_prefix_cache() -> Result<(), Box<dyn std::error::Error>> {
+    println!("## 4. Automatic Prefix Caching (APC)");
+    println!("16 requests sharing a 128-token system prompt + 16-token unique query:");
+    println!();
+    println!("| Prefix Cache | Total (ms) | Mean TTFT (ms) | Prefill Tokens Computed | Cached Tokens Skipped | Cache Hits |");
+    println!("| --- | ---: | ---: | ---: | ---: | ---: |");
+
+    let bytes = build_synthetic_llama_gguf(&SyntheticModelConfig::tiny(GgmlType::Q8_0))?;
+    let gguf = GgufFile::from_bytes(bytes)?;
+    let tok = Tokenizer::from_gguf(&gguf)?;
+    let model = LlamaModel::from_gguf(gguf, ComputeBackend::Auto, 2)?;
+    let mc = model.config();
+    let shared_prefix: Vec<u32> = (0..128).map(|i| ((i % 70) + 3) as u32).collect();
+
+    for enable_apc in [false, true] {
+        let kv_cfg = KvCacheConfig {
+            n_layers: mc.n_layers,
+            n_kv_heads: mc.n_kv_heads,
+            head_dim: mc.head_dim,
+            block_size: 16,
+            num_blocks: 128,
+            dtype: KvDtype::F16,
+            enable_prefix_cache: enable_apc,
+        };
+        let sched_cfg = SchedulerConfig {
+            max_num_seqs: 1,
+            max_num_batched_tokens: 256,
+            prefill_chunk_size: 256,
+            enable_chunked_prefill: false,
+            enable_prefix_cache: enable_apc,
+        };
+        let mut sched = Scheduler::new(sched_cfg, PagedKvCache::new(kv_cfg));
+        let metrics = MetricsRegistry::new();
+
+        let t0 = Instant::now();
+        let mut ttfts = Vec::new();
+        let mut cached_total = 0usize;
+
+        for i in 0..16usize {
+            let mut prompt = shared_prefix.clone();
+            for j in 0..16usize {
+                prompt.push(((i * 11 + j * 5) % 70 + 3) as u32);
+            }
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            sched.add_request(
+                Sequence::new(
+                    format!("apc-{i}"),
+                    prompt,
+                    SamplingParams {
+                        max_tokens: 4,
+                        temperature: 0.0,
+                        ..Default::default()
+                    },
+                    tx,
+                ),
+                &metrics,
+            );
+            while sched.has_pending() {
+                sched.step(&model, &tok, &metrics)?;
+            }
+            while let Ok(ev) = rx.try_recv() {
+                if let StreamEvent::Done {
+                    ttft_ms,
+                    cached_prompt_tokens,
+                    ..
+                } = ev
+                {
+                    ttfts.push(ttft_ms);
+                    cached_total += cached_prompt_tokens;
+                }
+            }
+        }
+
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mean_ttft = ttfts.iter().sum::<f64>() / ttfts.len().max(1) as f64;
+        let prefilled = metrics
+            .tokens_prefilled_total
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let hits = sched.kv_cache.stats().prefix_hits;
+        let label = if enable_apc { "ON" } else { "OFF" };
+
+        println!(
+            "| {label} | {total_ms:.1} | {mean_ttft:.2} | {prefilled} | {cached_total} | {hits} |"
+        );
+    }
+    println!();
+    Ok(())
+}
+
+fn bench_grammar_and_speculative() -> Result<(), Box<dyn std::error::Error>> {
+    println!("## 5. Constrained JSON Decoding & Speculative Decoding");
+
+    let bytes = build_synthetic_llama_gguf(&SyntheticModelConfig::tiny(GgmlType::Q8_0))?;
+    let gguf = GgufFile::from_bytes(bytes)?;
+    let tok = Tokenizer::from_gguf(&gguf)?;
+    let draft = LlamaModel::from_gguf(gguf, ComputeBackend::Auto, 1)?;
+    let target_bytes = build_synthetic_llama_gguf(&SyntheticModelConfig::tiny(GgmlType::Q8_0))?;
+    let target = LlamaModel::from_gguf(GgufFile::from_bytes(target_bytes)?, ComputeBackend::Auto, 1)?;
+
+    // Grammar masking microbenchmark
+    let mut masker = GrammarMasker::from_tokenizer(&tok);
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "status": { "type": "string", "enum": ["ok", "error"] },
+            "count": { "type": "integer" }
+        },
+        "required": ["status", "count"],
+        "additionalProperties": false
+    });
+    let constraint = JsonConstraint::JsonSchema(SchemaNode::from_json_schema(&schema));
+    let fsm = JsonFsm::new(&constraint);
+    let mut logits = vec![0.0f32; tok.vocab_size()];
+    // Warm mask cache
+    masker.apply_mask(&fsm, tok.eos_token_id(), &mut logits);
+    let mask_iters = 5000usize;
+    let t0 = Instant::now();
+    for _ in 0..mask_iters {
+        masker.apply_mask(&fsm, tok.eos_token_id(), &mut logits);
+    }
+    let mask_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / mask_iters as f64;
+    println!("- **JSON Schema Grammar Masking Overhead** (cached state): `{mask_us:.2} µs/token`");
+
+    // Speculative decoding (identical draft/target verifies 100% acceptance)
+    let mc = target.config();
+    let kv_cfg = KvCacheConfig {
+        n_layers: mc.n_layers,
+        n_kv_heads: mc.n_kv_heads,
+        head_dim: mc.head_dim,
+        block_size: 8,
+        num_blocks: 64,
+        dtype: KvDtype::F32,
+        enable_prefix_cache: false,
+    };
+    let mut d_kv = PagedKvCache::new(kv_cfg.clone());
+    let mut t_kv = PagedKvCache::new(kv_cfg);
+    let spec = speculative_generate(
+        &draft,
+        &mut d_kv,
+        &target,
+        &mut t_kv,
+        &[1, 5, 9, 13, 17, 21],
+        24,
+        4,
+        &SamplingParams {
+            temperature: 0.0,
+            max_tokens: 24,
+            ..Default::default()
+        },
+        None,
+    )?;
+    println!(
+        "- **Speculative Decoding** (identical draft/target, `K=4`, 24 tokens): acceptance `{:.1}%` (`{}/{}`), `{:.2}` tokens/target-step",
+        spec.acceptance_rate() * 100.0,
+        spec.accepted_tokens,
+        spec.proposed_tokens,
+        spec.tokens_per_target_step()
+    );
+    println!();
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("# `ferrite-llm` Benchmarks\n");
+    println!("Measured via `cargo run --release -p ferrite-bench`.\n");
+    println!("Environment: Windows (`x86_64`), AVX2+FMA available: `{}`.\n", ComputeBackend::avx2_available());
+    bench_matmul();
+    bench_scheduler()?;
+    bench_kv_memory()?;
+    bench_prefix_cache()?;
+    bench_grammar_and_speculative()?;
+    Ok(())
+}

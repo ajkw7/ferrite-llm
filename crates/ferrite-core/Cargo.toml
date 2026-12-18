@@ -1,0 +1,20 @@
+[package]
+name = "ferrite-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgpu-backend = ["dep:wgpu", "dep:bytemuck"]
+
+[dependencies]
+bytemuck = { workspace = true, optional = true }
+ferrite-gguf.workspace = true
+ferrite-kv.workspace = true
+half.workspace = true
+thiserror.workspace = true
+wgpu = { workspace = true, optional = true }
