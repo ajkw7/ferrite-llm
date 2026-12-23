@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use ferrite_core::{BatchToken, CoreError, LlamaModel};
 use ferrite_kv::{BlockTable, KvCacheError, PagedKvCache};
 
+use crate::draft::accept_or_replace;
 use crate::metrics::MetricsRegistry;
 use crate::sampler::{Rng, SamplingParams, logits_to_probs, sample_from_probs};
 
@@ -119,34 +120,15 @@ pub fn speculative_generate(
             let x = draft_tokens[i];
             let p = logits_to_probs(&mut target_logits_seq[i], params, &generated);
             let q = &draft_probs[i];
-            let p_x = p[x as usize];
-            let q_x = q[x as usize].max(1e-12);
-            let accept_prob = (p_x / q_x).min(1.0);
-
-            if rng.next_f32() <= accept_prob {
-                tokens.push(x);
-                generated.push(x);
-                n_accepted += 1;
-                accepted_total += 1;
-                if generated.len() >= max_new_tokens {
-                    break;
-                }
-            } else {
-                // Sample corrected token from residual norm(max(0, p - q)).
-                let mut residual: Vec<f32> = p
-                    .iter()
-                    .zip(q.iter())
-                    .map(|(&pv, &qv)| (pv - qv).max(0.0))
-                    .collect();
-                let r_sum: f32 = residual.iter().sum();
-                if r_sum > 0.0 {
-                    for rv in &mut residual {
-                        *rv /= r_sum;
-                    }
-                    bonus_or_corrected = Some(sample_from_probs(&residual, &mut rng));
-                } else {
-                    bonus_or_corrected = Some(sample_from_probs(&p, &mut rng));
-                }
+            if let Err(corrected) = accept_or_replace(&p, q, x, &mut rng) {
+                bonus_or_corrected = Some(corrected);
+                break;
+            }
+            tokens.push(x);
+            generated.push(x);
+            n_accepted += 1;
+            accepted_total += 1;
+            if generated.len() >= max_new_tokens {
                 break;
             }
         }

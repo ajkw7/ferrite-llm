@@ -1,0 +1,570 @@
+use std::sync::Mutex;
+
+use cubecl::prelude::*;
+use ferrite_gguf::{GgmlType, RopeLayout};
+use ferrite_kv::{BlockId, KvCacheConfig};
+
+use crate::buffer::GpuBuf;
+use crate::error::CubeError;
+use crate::kernels::elementwise::{
+    add_bias_batched_kernel, add_inplace_kernel, gather_rows_kernel, rmsnorm_kernel, rope_kernel,
+    silu_mul_kernel,
+};
+use crate::kernels::quant_matmul::{
+    matmul_f16_kernel, matmul_f32_kernel, matmul_q4_0_kernel, matmul_q4_k_kernel,
+    matmul_q5_k_kernel, matmul_q6_k_kernel, matmul_q8_0_kernel,
+};
+use crate::kernels::{ROWS_X, WORKGROUP_SIZE};
+use crate::kv_pool::CubeKvPool;
+
+/// Device-resident quantized weight matrix.
+pub struct CubeWeight {
+    buf: GpuBuf<u32>,
+    ggml_type: GgmlType,
+    rows: usize,
+    cols: usize,
+}
+
+impl CubeWeight {
+    /// Upload a weight tensor. Quant types without a dedicated CubeCL kernel (`Q5_0`, `Q5_1`)
+    /// are dequantized to `F32` on upload so every GGUF model supported by `ferrite-core` runs
+    /// completely on GPU.
+    pub fn upload(
+        client: &Client,
+        ggml_type: GgmlType,
+        bytes: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, CubeError> {
+        let (stored_type, buf) = match ggml_type {
+            GgmlType::Q8_0
+            | GgmlType::Q4_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::F32
+            | GgmlType::F16 => (
+                ggml_type,
+                GpuBuf::<u32>::from_bytes_padded_u32(client, bytes),
+            ),
+            GgmlType::Q5_0 | GgmlType::Q5_1 => {
+                let row_bytes = cols / ggml_type.block_size() * ggml_type.type_size();
+                let mut f32_vals = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    let src = &bytes[r * row_bytes..(r + 1) * row_bytes];
+                    let dst = &mut f32_vals[r * cols..(r + 1) * cols];
+                    dequantize_q5_fallback(ggml_type, src, dst);
+                }
+                (
+                    GgmlType::F32,
+                    GpuBuf::<u32>::from_bytes_padded_u32(client, bytemuck::cast_slice(&f32_vals)),
+                )
+            }
+        };
+        Ok(Self {
+            buf,
+            ggml_type: stored_type,
+            rows,
+            cols,
+        })
+    }
+
+    pub fn matmul(
+        &self,
+        client: &Client,
+        xs: &GpuBuf<f32>,
+        out: &GpuBuf<f32>,
+        n_tokens: usize,
+    ) -> Result<(), CubeError> {
+        if n_tokens == 0 || self.rows == 0 {
+            return Ok(());
+        }
+        let rows_u32 = self.rows as u32;
+        let cols_u32 = self.cols as u32;
+        let gx = rows_u32.min(ROWS_X);
+        let gy = rows_u32.div_ceil(ROWS_X);
+        let cube_count = CubeCount::Static(gx, gy, n_tokens as u32);
+        let cube_dim = CubeDim::new_1d(WORKGROUP_SIZE as u32);
+        let groups = (self.cols / 32) as u32;
+
+        match self.ggml_type {
+            GgmlType::Q8_0 => matmul_q8_0_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows_u32,
+                cols_u32,
+                groups,
+            ),
+            GgmlType::Q4_0 => matmul_q4_0_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows_u32,
+                cols_u32,
+                groups,
+            ),
+            GgmlType::Q4K => matmul_q4_k_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows_u32,
+                cols_u32,
+                groups,
+            ),
+            GgmlType::Q5K => matmul_q5_k_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows_u32,
+                cols_u32,
+                groups,
+            ),
+            GgmlType::Q6K => matmul_q6_k_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows_u32,
+                cols_u32,
+                groups,
+            ),
+            GgmlType::F32 => matmul_f32_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows_u32,
+                cols_u32,
+            ),
+            GgmlType::F16 => matmul_f16_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows_u32,
+                cols_u32,
+            ),
+            other => {
+                return Err(CubeError::UnsupportedWeightType(other.to_string()));
+            }
+        };
+        Ok(())
+    }
+}
+
+/// Device-resident weights for a single transformer layer.
+pub struct CubeLayerWeights {
+    pub attn_norm: GpuBuf<f32>,
+    pub wq: CubeWeight,
+    pub wk: CubeWeight,
+    pub wv: CubeWeight,
+    pub wo: CubeWeight,
+    pub bq: Option<GpuBuf<f32>>,
+    pub bk: Option<GpuBuf<f32>>,
+    pub bv: Option<GpuBuf<f32>>,
+    pub ffn_norm: GpuBuf<f32>,
+    pub w_gate: CubeWeight,
+    pub w_up: CubeWeight,
+    pub w_down: CubeWeight,
+}
+
+/// Model hyperparameters needed for device-resident forward execution.
+#[derive(Debug, Clone)]
+pub struct CubeModelParams {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub vocab_size: usize,
+    pub rms_norm_eps: f32,
+    pub rope_layout: RopeLayout,
+}
+
+/// Per-batch device forward inputs (all CPU metadata prepared from `PagedKvCache`).
+pub struct CubeForwardInput<'a> {
+    pub hidden: &'a [f32],
+    pub n_tokens: usize,
+    pub positions: &'a [u32],
+    pub phys_blocks: &'a [u32],
+    pub slots: &'a [u32],
+    pub flat_block_tables: &'a [u32],
+    pub table_offsets: &'a [u32],
+    pub cow_copies: &'a [(BlockId, BlockId)],
+    pub logit_indices: &'a [u32],
+    pub kv_config: &'a KvCacheConfig,
+}
+
+/// Full device-resident LLM executor backed by CubeCL (`wgpu` or `cuda`).
+pub struct CubeExecutor {
+    adapter: String,
+    client: Client,
+    params: CubeModelParams,
+    layers: Vec<CubeLayerWeights>,
+    output_norm: GpuBuf<f32>,
+    output: CubeWeight,
+    rope_freqs: GpuBuf<f32>,
+    kv_pool: Mutex<Option<CubeKvPool>>,
+}
+
+impl CubeExecutor {
+    pub fn new(
+        client: Client,
+        adapter: String,
+        params: CubeModelParams,
+        layers: Vec<CubeLayerWeights>,
+        output_norm: GpuBuf<f32>,
+        output: CubeWeight,
+        rope_freqs: GpuBuf<f32>,
+    ) -> Self {
+        Self {
+            adapter,
+            client,
+            params,
+            layers,
+            output_norm,
+            output,
+            rope_freqs,
+            kv_pool: Mutex::new(None),
+        }
+    }
+
+    pub fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Number of weight matrices held in GPU memory.
+    pub fn weight_count(&self) -> usize {
+        self.layers.len() * 7 + 1
+    }
+
+    /// Execute the entire transformer forward pass on GPU with zero host-device reads
+    /// between layers. Returns logits flattened as `[logit_indices.len() * vocab_size]`.
+    pub fn forward(&self, input: &CubeForwardInput<'_>) -> Result<Vec<f32>, CubeError> {
+        let n = input.n_tokens;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let p = &self.params;
+        if p.head_dim > 256 {
+            return Err(CubeError::InvalidShape {
+                name: "head_dim".to_string(),
+                reason: format!(
+                    "CubeCL paged attention supports head_dim <= 256, got {}",
+                    p.head_dim
+                ),
+            });
+        }
+
+        let mut kv_guard = self
+            .kv_pool
+            .lock()
+            .map_err(|_| CubeError::KvMismatch("KV pool mutex poisoned".to_string()))?;
+        let needs_new = kv_guard
+            .as_ref()
+            .is_none_or(|pool| !pool.matches(input.kv_config));
+        if needs_new {
+            *kv_guard = Some(CubeKvPool::new(&self.client, input.kv_config)?);
+        }
+        let kv_pool = kv_guard
+            .as_ref()
+            .ok_or_else(|| CubeError::KvMismatch("KV pool missing".to_string()))?;
+
+        kv_pool.sync_cow_copies(&self.client, input.cow_copies)?;
+
+        let h = p.hidden_size;
+        let q_dim = p.n_heads * p.head_dim;
+        let kv_dim = p.n_kv_heads * p.head_dim;
+        let inter = p.intermediate_size;
+        let half_split = p.rope_layout == RopeLayout::HalfSplit;
+
+        let hidden = GpuBuf::from_slice(&self.client, input.hidden);
+        let positions = GpuBuf::from_slice(&self.client, input.positions);
+        let phys_blocks = GpuBuf::from_slice(&self.client, input.phys_blocks);
+        let slots = GpuBuf::from_slice(&self.client, input.slots);
+        let flat_tables = GpuBuf::from_slice(&self.client, input.flat_block_tables);
+        let table_offsets = GpuBuf::from_slice(&self.client, input.table_offsets);
+
+        let x_norm = GpuBuf::empty(&self.client, n * h);
+        let q = GpuBuf::empty(&self.client, n * q_dim);
+        let k = GpuBuf::empty(&self.client, n * kv_dim);
+        let v = GpuBuf::empty(&self.client, n * kv_dim);
+        let attn_out = GpuBuf::empty(&self.client, n * q_dim);
+        let proj = GpuBuf::empty(&self.client, n * h);
+        let gate = GpuBuf::empty(&self.client, n * inter);
+        let up = GpuBuf::empty(&self.client, n * inter);
+        let down = GpuBuf::empty(&self.client, n * h);
+
+        for (layer_idx, lw) in self.layers.iter().enumerate() {
+            launch_rmsnorm(
+                &self.client,
+                &hidden,
+                &lw.attn_norm,
+                &x_norm,
+                n,
+                h,
+                p.rms_norm_eps,
+            )?;
+
+            lw.wq.matmul(&self.client, &x_norm, &q, n)?;
+            lw.wk.matmul(&self.client, &x_norm, &k, n)?;
+            lw.wv.matmul(&self.client, &x_norm, &v, n)?;
+
+            if let Some(bq) = &lw.bq {
+                launch_add_bias(&self.client, &q, bq, n, q_dim)?;
+            }
+            if let Some(bk) = &lw.bk {
+                launch_add_bias(&self.client, &k, bk, n, kv_dim)?;
+            }
+            if let Some(bv) = &lw.bv {
+                launch_add_bias(&self.client, &v, bv, n, kv_dim)?;
+            }
+
+            launch_rope(
+                &self.client,
+                &q,
+                &positions,
+                &self.rope_freqs,
+                n,
+                p.n_heads,
+                p.head_dim,
+                half_split,
+            )?;
+            launch_rope(
+                &self.client,
+                &k,
+                &positions,
+                &self.rope_freqs,
+                n,
+                p.n_kv_heads,
+                p.head_dim,
+                half_split,
+            )?;
+
+            kv_pool.write_kv(&self.client, layer_idx, n, &k, &v, &phys_blocks, &slots)?;
+            kv_pool.paged_gqa_attention(
+                &self.client,
+                layer_idx,
+                n,
+                p.n_heads,
+                &q,
+                &flat_tables,
+                &table_offsets,
+                &positions,
+                &attn_out,
+            )?;
+
+            lw.wo.matmul(&self.client, &attn_out, &proj, n)?;
+            launch_add_inplace(&self.client, &hidden, &proj, n * h)?;
+
+            launch_rmsnorm(
+                &self.client,
+                &hidden,
+                &lw.ffn_norm,
+                &x_norm,
+                n,
+                h,
+                p.rms_norm_eps,
+            )?;
+            lw.w_gate.matmul(&self.client, &x_norm, &gate, n)?;
+            lw.w_up.matmul(&self.client, &x_norm, &up, n)?;
+            launch_silu_mul(&self.client, &gate, &up, n * inter)?;
+            lw.w_down.matmul(&self.client, &gate, &down, n)?;
+            launch_add_inplace(&self.client, &hidden, &down, n * h)?;
+        }
+
+        let n_logits = input.logit_indices.len();
+        if n_logits == 0 {
+            return Ok(Vec::new());
+        }
+        let indices = GpuBuf::from_slice(&self.client, input.logit_indices);
+        let last_hidden = GpuBuf::empty(&self.client, n_logits * h);
+        gather_rows_kernel::launch(
+            &self.client,
+            CubeCount::Static(n_logits as u32, 1, 1),
+            CubeDim::new_1d(WORKGROUP_SIZE as u32),
+            hidden.arg(),
+            indices.arg(),
+            last_hidden.arg(),
+            n_logits as u32,
+            h as u32,
+        );
+
+        let last_norm = GpuBuf::empty(&self.client, n_logits * h);
+        launch_rmsnorm(
+            &self.client,
+            &last_hidden,
+            &self.output_norm,
+            &last_norm,
+            n_logits,
+            h,
+            p.rms_norm_eps,
+        )?;
+
+        let logits = GpuBuf::empty(&self.client, n_logits * p.vocab_size);
+        self.output
+            .matmul(&self.client, &last_norm, &logits, n_logits)?;
+        logits.read_all(&self.client)
+    }
+}
+
+pub(crate) fn launch_rmsnorm(
+    client: &Client,
+    x: &GpuBuf<f32>,
+    weight: &GpuBuf<f32>,
+    out: &GpuBuf<f32>,
+    n_tokens: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<(), CubeError> {
+    rmsnorm_kernel::launch(
+        client,
+        CubeCount::Static(n_tokens as u32, 1, 1),
+        CubeDim::new_1d(WORKGROUP_SIZE as u32),
+        x.arg(),
+        weight.arg(),
+        out.arg(),
+        hidden as u32,
+        eps,
+    );
+    Ok(())
+}
+
+pub(crate) fn launch_add_inplace(
+    client: &Client,
+    dst: &GpuBuf<f32>,
+    src: &GpuBuf<f32>,
+    len: usize,
+) -> Result<(), CubeError> {
+    let groups = len.div_ceil(WORKGROUP_SIZE) as u32;
+    add_inplace_kernel::launch(
+        client,
+        CubeCount::Static(groups.max(1), 1, 1),
+        CubeDim::new_1d(WORKGROUP_SIZE as u32),
+        dst.arg(),
+        src.arg(),
+        len as u32,
+    );
+    Ok(())
+}
+
+pub(crate) fn launch_add_bias(
+    client: &Client,
+    dst: &GpuBuf<f32>,
+    bias: &GpuBuf<f32>,
+    n_tokens: usize,
+    dim: usize,
+) -> Result<(), CubeError> {
+    let total = n_tokens * dim;
+    let groups = total.div_ceil(WORKGROUP_SIZE) as u32;
+    add_bias_batched_kernel::launch(
+        client,
+        CubeCount::Static(groups.max(1), 1, 1),
+        CubeDim::new_1d(WORKGROUP_SIZE as u32),
+        dst.arg(),
+        bias.arg(),
+        n_tokens as u32,
+        dim as u32,
+    );
+    Ok(())
+}
+
+pub(crate) fn launch_silu_mul(
+    client: &Client,
+    gate: &GpuBuf<f32>,
+    up: &GpuBuf<f32>,
+    len: usize,
+) -> Result<(), CubeError> {
+    let groups = len.div_ceil(WORKGROUP_SIZE) as u32;
+    silu_mul_kernel::launch(
+        client,
+        CubeCount::Static(groups.max(1), 1, 1),
+        CubeDim::new_1d(WORKGROUP_SIZE as u32),
+        gate.arg(),
+        up.arg(),
+        len as u32,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_rope(
+    client: &Client,
+    vec: &GpuBuf<f32>,
+    positions: &GpuBuf<u32>,
+    rope_freqs: &GpuBuf<f32>,
+    n_tokens: usize,
+    n_heads: usize,
+    head_dim: usize,
+    half_split: bool,
+) -> Result<(), CubeError> {
+    rope_kernel::launch(
+        client,
+        CubeCount::Static(n_tokens as u32, n_heads as u32, 1),
+        CubeDim::new_1d(WORKGROUP_SIZE as u32),
+        vec.arg(),
+        positions.arg(),
+        rope_freqs.arg(),
+        n_heads as u32,
+        head_dim as u32,
+        half_split,
+    );
+    Ok(())
+}
+
+fn dequantize_q5_fallback(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
+    match ty {
+        GgmlType::Q5_0 => {
+            for (b, block) in src.as_chunks::<22>().0.iter().enumerate() {
+                let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+                let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+                let out = &mut dst[b * 32..(b + 1) * 32];
+                for i in 0..16 {
+                    let q0 = ((block[6 + i] & 0x0F) as u32) | (((qh >> i) & 1) << 4);
+                    let q1 = ((block[6 + i] >> 4) as u32) | (((qh >> (i + 16)) & 1) << 4);
+                    out[i] = (q0 as i32 - 16) as f32 * d;
+                    out[i + 16] = (q1 as i32 - 16) as f32 * d;
+                }
+            }
+        }
+        GgmlType::Q5_1 => {
+            for (b, block) in src.as_chunks::<24>().0.iter().enumerate() {
+                let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+                let m = half::f16::from_le_bytes([block[2], block[3]]).to_f32();
+                let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+                let out = &mut dst[b * 32..(b + 1) * 32];
+                for i in 0..16 {
+                    let q0 = ((block[8 + i] & 0x0F) as u32) | (((qh >> i) & 1) << 4);
+                    let q1 = ((block[8 + i] >> 4) as u32) | (((qh >> (i + 16)) & 1) << 4);
+                    out[i] = q0 as f32 * d + m;
+                    out[i + 16] = q1 as f32 * d + m;
+                }
+            }
+        }
+        _ => {}
+    }
+}

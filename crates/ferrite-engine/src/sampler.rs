@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use ferrite_grammar::JsonConstraint;
 
 /// Deterministic SplitMix64 PRNG for reproducible token sampling and speculative decoding.
@@ -25,8 +27,10 @@ impl Rng {
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
     pub max_tokens: usize,
+    /// 0 always takes the most likely token.
     pub temperature: f32,
     pub top_p: f32,
+    /// 0 turns the filter off.
     pub top_k: usize,
     pub repetition_penalty: f32,
     pub seed: u64,
@@ -50,11 +54,14 @@ impl Default for SamplingParams {
 }
 
 /// Convert raw logits to a normalized probability distribution (with temperature,
-/// top-k, top-p, and repetition penalty applied).
+/// top-k, top-p, and repetition penalty applied). The penalty applies once to each distinct token
+/// in `history`; callers pass the generated tokens, without the prompt.
 pub fn logits_to_probs(logits: &mut [f32], params: &SamplingParams, history: &[u32]) -> Vec<f32> {
     if (params.repetition_penalty - 1.0).abs() > 1e-6 {
+        let mut seen = HashSet::new();
         for &tok in history {
-            if let Some(l) = logits.get_mut(tok as usize)
+            if seen.insert(tok)
+                && let Some(l) = logits.get_mut(tok as usize)
                 && l.is_finite()
             {
                 if *l > 0.0 {
@@ -115,7 +122,8 @@ pub fn logits_to_probs(logits: &mut [f32], params: &SamplingParams, history: &[u
         }
     }
 
-    if params.top_p > 0.0 && params.top_p < 1.0 {
+    // At least the top token is kept, also with `top_p` 0.
+    if params.top_p < 1.0 {
         let mut cum = 0.0f32;
         let mut keep = 0usize;
         for &(_, p) in &exps {
@@ -178,4 +186,38 @@ pub fn sample_token(
     let probs = logits_to_probs(logits, params, history);
     let token = sample_from_probs(&probs, rng);
     (token, probs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probs(params: &SamplingParams, history: &[u32]) -> Vec<f32> {
+        logits_to_probs(&mut [10.0, 9.0, -1.0, -1.05], params, history)
+    }
+
+    #[test]
+    fn repetition_penalty_counts_each_token_once() {
+        let params = SamplingParams {
+            temperature: 1.0,
+            repetition_penalty: 1.1,
+            ..Default::default()
+        };
+        let once = probs(&params, &[0, 2]);
+        assert_eq!(once, probs(&params, &[0, 2, 0, 0, 2, 0]));
+        // 10 / 1.1 is still above 9, and -1 * 1.1 is below -1.05.
+        assert!(once[0] > once[1] && once[2] < once[3]);
+    }
+
+    #[test]
+    fn top_p_zero_keeps_only_the_top_token() {
+        for top_p in [0.0, 1e-6] {
+            let params = SamplingParams {
+                temperature: 1.0,
+                top_p,
+                ..Default::default()
+            };
+            assert_eq!(probs(&params, &[]), [1.0, 0.0, 0.0, 0.0]);
+        }
+    }
 }

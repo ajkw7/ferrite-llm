@@ -5,6 +5,8 @@ use std::arch::x86_64::*;
 
 use half::f16;
 
+use crate::quant::k_scales;
+
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn hsum256_ps(v: __m256) -> f32 {
@@ -55,7 +57,12 @@ pub unsafe fn dot_f32_avx2(w: &[u8], x: &[f32]) -> f32 {
 pub unsafe fn dot_q8_0_f32_avx2(w: &[u8], x: &[f32]) -> f32 {
     let mut acc = _mm256_setzero_ps();
 
-    for (block, xb) in w.as_chunks::<34>().0.iter().zip(x.as_chunks::<32>().0.iter()) {
+    for (block, xb) in w
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<32>().0.iter())
+    {
         let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
         let scale_v = _mm256_set1_ps(scale);
         let q_ptr = block[2..].as_ptr();
@@ -90,7 +97,12 @@ pub unsafe fn dot_q4_0_f32_avx2(w: &[u8], x: &[f32]) -> f32 {
     let mask_low = _mm_set1_epi8(0x0F);
     let offset_8 = _mm256_set1_epi32(8);
 
-    for (block, xb) in w.as_chunks::<18>().0.iter().zip(x.as_chunks::<32>().0.iter()) {
+    for (block, xb) in w
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<32>().0.iter())
+    {
         let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
         let scale_v = _mm256_set1_ps(scale);
         let q_ptr = block[2..].as_ptr();
@@ -123,5 +135,121 @@ pub unsafe fn dot_q4_0_f32_avx2(w: &[u8], x: &[f32]) -> f32 {
         acc = _mm256_fmadd_ps(block_acc, scale_v, acc);
     }
 
+    unsafe { hsum256_ps(acc) }
+}
+
+/// Lane sums of `q * x` for 16 signed bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn mul_i8x16(q: __m128i, x: &[f32; 16]) -> __m256 {
+    let lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+    let hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(q)));
+    // SAFETY: `x` has 16 elements and unaligned loads are allowed.
+    let (x0, x1) = unsafe {
+        (
+            _mm256_loadu_ps(x.as_ptr()),
+            _mm256_loadu_ps(x.as_ptr().add(8)),
+        )
+    };
+    _mm256_fmadd_ps(hi, x1, _mm256_mul_ps(lo, x0))
+}
+
+/// AVX2+FMA dot product between GGML `Q4_K` blocks and an `f32` activation slice.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `fma`.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn dot_q4_k_f32_avx2(w: &[u8], x: &[f32]) -> f32 {
+    let mask_low = _mm_set1_epi8(0x0F);
+    let mut acc = _mm256_setzero_ps();
+    for (block, xb) in w
+        .as_chunks::<144>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<256>().0.iter())
+    {
+        let scales = k_scales(block);
+        let packed = block[16..].as_chunks::<16>().0;
+        let (x16, _) = xb.as_chunks::<16>();
+        for (g, (scale, offset)) in scales.into_iter().enumerate() {
+            let mut products = _mm256_setzero_ps();
+            let mut plain = _mm256_setzero_ps();
+            for half in 0..2 {
+                let bytes: &[u8; 16] = &packed[g / 2 * 2 + half];
+                let xs = &x16[g * 2 + half];
+                // SAFETY: `bytes` has 16 elements and `xs` 16; unaligned loads are allowed.
+                let (q, x0, x1) = unsafe {
+                    (
+                        _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>()),
+                        _mm256_loadu_ps(xs.as_ptr()),
+                        _mm256_loadu_ps(xs.as_ptr().add(8)),
+                    )
+                };
+                let q = if g % 2 == 0 {
+                    q
+                } else {
+                    _mm_srli_epi16::<4>(q)
+                };
+                products = _mm256_add_ps(products, mul_i8x16(_mm_and_si128(q, mask_low), xs));
+                plain = _mm256_add_ps(plain, _mm256_add_ps(x0, x1));
+            }
+            acc = _mm256_fmadd_ps(products, _mm256_set1_ps(scale), acc);
+            acc = _mm256_fnmadd_ps(plain, _mm256_set1_ps(offset), acc);
+        }
+    }
+    // SAFETY: the caller guarantees AVX2 support.
+    unsafe { hsum256_ps(acc) }
+}
+
+/// AVX2+FMA dot product between GGML `Q6_K` blocks and an `f32` activation slice.
+///
+/// # Safety
+/// Caller must ensure the CPU supports `avx2` and `fma`.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn dot_q6_k_f32_avx2(w: &[u8], x: &[f32]) -> f32 {
+    let mask_low = _mm_set1_epi8(0x0F);
+    let mask_high = _mm_set1_epi8(0x30);
+    let center = _mm_set1_epi8(32);
+    let mut acc = _mm256_setzero_ps();
+    for (block, xb) in w
+        .as_chunks::<210>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<256>().0.iter())
+    {
+        let scale = f16::from_le_bytes([block[208], block[209]]).to_f32();
+        let (low, _) = block[..128].as_chunks::<16>();
+        let (high, _) = block[128..192].as_chunks::<16>();
+        for (i, xs) in xb.as_chunks::<16>().0.iter().enumerate() {
+            // Each half of 128 values has 64 bytes of nibbles and 32 bytes of bit pairs.
+            let (half, group, part) = (i / 8, i % 8 / 2, i % 2);
+            let low: &[u8; 16] = &low[half * 4 + (group % 2) * 2 + part];
+            let high: &[u8; 16] = &high[half * 2 + part];
+            // SAFETY: both arrays have 16 bytes and unaligned loads are allowed.
+            let (low, high) = unsafe {
+                (
+                    _mm_loadu_si128(low.as_ptr().cast::<__m128i>()),
+                    _mm_loadu_si128(high.as_ptr().cast::<__m128i>()),
+                )
+            };
+            let low = if group < 2 {
+                low
+            } else {
+                _mm_srli_epi16::<4>(low)
+            };
+            // Move the bit pair of this group to bits 4 and 5.
+            let high = match group {
+                0 => _mm_slli_epi16::<4>(high),
+                1 => _mm_slli_epi16::<2>(high),
+                2 => high,
+                _ => _mm_srli_epi16::<2>(high),
+            };
+            let q = _mm_or_si128(_mm_and_si128(low, mask_low), _mm_and_si128(high, mask_high));
+            let products = mul_i8x16(_mm_sub_epi8(q, center), xs);
+            let sub_scale = f32::from(block[192 + i].cast_signed());
+            acc = _mm256_fmadd_ps(products, _mm256_set1_ps(scale * sub_scale), acc);
+        }
+    }
+    // SAFETY: the caller guarantees AVX2 support.
     unsafe { hsum256_ps(acc) }
 }

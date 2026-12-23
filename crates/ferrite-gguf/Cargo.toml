@@ -10,7 +10,12 @@ workspace = true
 [dependencies]
 half.workspace = true
 memmap2.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+regex.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true

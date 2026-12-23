@@ -1,0 +1,21 @@
+[package]
+name = "ferrite-cubecl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgpu = ["cubecl/wgpu"]
+cuda = ["cubecl/cuda"]
+
+[dependencies]
+bytemuck.workspace = true
+cubecl = { version = "0.11", default-features = false }
+ferrite-gguf.workspace = true
+ferrite-kv.workspace = true
+half.workspace = true
+thiserror.workspace = true

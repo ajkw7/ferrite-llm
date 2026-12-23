@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use ferrite_core::{
-    ComputeBackend, LlamaModel, matvec_quantized, quantize_q4_0, quantize_q8_0,
+    ComputeBackend, CpuFeatures, LlamaModel, matvec_quantized, quantize_q4_0, quantize_q8_0,
 };
 use ferrite_engine::{
     MetricsRegistry, SamplingParams, Scheduler, SchedulerConfig, Sequence, StreamEvent,
@@ -26,7 +26,14 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn bench_matmul() {
     println!("## 1. Quantized Matmul Microbenchmark (Scalar vs AVX2+FMA)");
-    println!("| Format | Shape (rows x cols) | Scalar (ms) | AVX2 (ms) | Speedup | Bandwidth (GB/s) |");
+    // Without this, the AVX2 column would show the scalar kernels again.
+    if let Err(err) = ComputeBackend::Avx2.check(CpuFeatures::detect()) {
+        println!("Skipped: {err}.\n");
+        return;
+    }
+    println!(
+        "| Format | Shape (rows x cols) | Scalar (ms) | AVX2 (ms) | Speedup | Bandwidth (GB/s) |"
+    );
     println!("| --- | --- | ---: | ---: | ---: | ---: |");
 
     let shapes = [(1024usize, 1024usize), (2048, 2048), (2048, 5632)];
@@ -44,18 +51,54 @@ fn bench_matmul() {
             ("Q4_0", GgmlType::Q4_0, quantize_q4_0(&w_f32)),
         ] {
             // Warmup
-            matvec_quantized(&encoded, ty, rows, cols, &x, &mut out, ComputeBackend::Scalar, 1);
-            matvec_quantized(&encoded, ty, rows, cols, &x, &mut out, ComputeBackend::Avx2, 1);
+            matvec_quantized(
+                &encoded,
+                ty,
+                rows,
+                cols,
+                &x,
+                &mut out,
+                ComputeBackend::Scalar,
+                1,
+            );
+            matvec_quantized(
+                &encoded,
+                ty,
+                rows,
+                cols,
+                &x,
+                &mut out,
+                ComputeBackend::Avx2,
+                1,
+            );
 
             let t0 = Instant::now();
             for _ in 0..iters {
-                matvec_quantized(&encoded, ty, rows, cols, &x, &mut out, ComputeBackend::Scalar, 1);
+                matvec_quantized(
+                    &encoded,
+                    ty,
+                    rows,
+                    cols,
+                    &x,
+                    &mut out,
+                    ComputeBackend::Scalar,
+                    1,
+                );
             }
             let scalar_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
             let t1 = Instant::now();
             for _ in 0..iters {
-                matvec_quantized(&encoded, ty, rows, cols, &x, &mut out, ComputeBackend::Avx2, 1);
+                matvec_quantized(
+                    &encoded,
+                    ty,
+                    rows,
+                    cols,
+                    &x,
+                    &mut out,
+                    ComputeBackend::Avx2,
+                    1,
+                );
             }
             let avx_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
             let speedup = scalar_ms / avx_ms.max(1e-9);
@@ -70,9 +113,133 @@ fn bench_matmul() {
     println!();
 }
 
+#[cfg(feature = "cubecl-wgpu")]
+fn bench_cubecl_wgpu() -> Result<(), Box<dyn std::error::Error>> {
+    use ferrite_core::ferrite_cubecl::{CubeWeight, GpuBuf, try_new_wgpu_client};
+
+    println!("## 1b. Quantized Matmul on CubeCL wgpu (vs Scalar & AVX2)");
+    let (client, device_name) = match try_new_wgpu_client() {
+        Ok(pair) => pair,
+        Err(err) => {
+            println!("Skipped: no usable CubeCL wgpu GPU adapter ({err}).\n");
+            return Ok(());
+        }
+    };
+
+    let avx2_ok = ComputeBackend::Avx2
+        .check(CpuFeatures::detect())
+        .is_ok();
+    println!("Device: `{device_name}` (GPU timing includes kernel launch + host readback).\n");
+    println!(
+        "| Format | Shape (rows x cols) | Scalar (ms) | AVX2 (ms) | CubeCL wgpu (ms) | wgpu vs AVX2 | wgpu BW (GB/s) |"
+    );
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
+
+    let shapes = [(1024usize, 1024usize), (2048, 2048), (2048, 5632)];
+    let iters = 8usize;
+
+    for (rows, cols) in shapes {
+        let w_f32: Vec<f32> = (0..(rows * cols))
+            .map(|i| ((i as f32) * 0.007).sin() * 0.5)
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.013).cos()).collect();
+        let mut out = vec![0.0f32; rows];
+        let x_gpu = GpuBuf::from_slice(&client, &x);
+        let out_gpu = GpuBuf::<f32>::empty(&client, rows);
+
+        for (label, ty, encoded) in [
+            ("Q8_0", GgmlType::Q8_0, quantize_q8_0(&w_f32)),
+            ("Q4_0", GgmlType::Q4_0, quantize_q4_0(&w_f32)),
+        ] {
+            matvec_quantized(
+                &encoded,
+                ty,
+                rows,
+                cols,
+                &x,
+                &mut out,
+                ComputeBackend::Scalar,
+                1,
+            );
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                matvec_quantized(
+                    &encoded,
+                    ty,
+                    rows,
+                    cols,
+                    &x,
+                    &mut out,
+                    ComputeBackend::Scalar,
+                    1,
+                );
+            }
+            let scalar_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let avx_ms = if avx2_ok {
+                matvec_quantized(
+                    &encoded,
+                    ty,
+                    rows,
+                    cols,
+                    &x,
+                    &mut out,
+                    ComputeBackend::Avx2,
+                    1,
+                );
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    matvec_quantized(
+                        &encoded,
+                        ty,
+                        rows,
+                        cols,
+                        &x,
+                        &mut out,
+                        ComputeBackend::Avx2,
+                        1,
+                    );
+                }
+                Some(t1.elapsed().as_secs_f64() * 1000.0 / iters as f64)
+            } else {
+                None
+            };
+
+            let w_gpu = CubeWeight::upload(&client, ty, &encoded, rows, cols)?;
+            w_gpu.matmul(&client, &x_gpu, &out_gpu, 1)?;
+            let _ = out_gpu.read_all(&client)?;
+
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                w_gpu.matmul(&client, &x_gpu, &out_gpu, 1)?;
+                let _ = out_gpu.read_all(&client)?;
+            }
+            let wgpu_ms = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let bytes = (encoded.len() + x.len() * 4 + out.len() * 4) as f64;
+            let gbps = bytes / (wgpu_ms / 1000.0).max(1e-9) / 1e9;
+            let avx_cell = match avx_ms {
+                Some(ms) => format!("{ms:.3}"),
+                None => "n/a".to_string(),
+            };
+            let speedup_cell = match avx_ms {
+                Some(ms) => format!("{:.2}x", ms / wgpu_ms.max(1e-9)),
+                None => format!("{:.2}x (vs scalar)", scalar_ms / wgpu_ms.max(1e-9)),
+            };
+
+            println!(
+                "| {label} | {rows} x {cols} | {scalar_ms:.3} | {avx_cell} | {wgpu_ms:.3} | {speedup_cell} | {gbps:.2} |"
+            );
+        }
+    }
+    println!();
+    Ok(())
+}
+
 fn bench_scheduler() -> Result<(), Box<dyn std::error::Error>> {
     println!("## 2. Continuous Batching + Chunked Prefill vs Sequential Baseline");
-    println!("| Mode | Concurrency | Total (ms) | Throughput (tok/s) | TTFT p50 (ms) | TTFT p99 (ms) | E2E p99 (ms) |");
+    println!(
+        "| Mode | Concurrency | Total (ms) | Throughput (tok/s) | TTFT p50 (ms) | TTFT p99 (ms) | E2E p99 (ms) |"
+    );
     println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
 
     let bytes = build_synthetic_llama_gguf(&SyntheticModelConfig::tiny(GgmlType::Q8_0))?;
@@ -109,7 +276,9 @@ fn bench_scheduler() -> Result<(), Box<dyn std::error::Error>> {
             let t0 = Instant::now();
             for i in 0..concurrency {
                 let prompt_len = if i % 2 == 0 { 96 } else { 24 };
-                let prompt: Vec<u32> = (0..prompt_len).map(|j| ((i * 7 + j * 3) % 80 + 3) as u32).collect();
+                let prompt: Vec<u32> = (0..prompt_len)
+                    .map(|j| ((i * 7 + j * 3) % 80 + 3) as u32)
+                    .collect();
                 let (tx, rx) = mpsc::unbounded_channel();
                 sched.add_request(
                     Sequence::new(
@@ -168,9 +337,13 @@ fn bench_scheduler() -> Result<(), Box<dyn std::error::Error>> {
 
 fn bench_kv_memory() -> Result<(), Box<dyn std::error::Error>> {
     println!("## 3. Paged KV-Cache vs Static Contiguous KV Allocation");
-    println!("32 concurrent variable-length sequences (lengths 16..512, `max_seq_len = 512`, `block_size = 16`, F16):");
+    println!(
+        "32 concurrent variable-length sequences (lengths 16..512, `max_seq_len = 512`, `block_size = 16`, F16):"
+    );
     println!();
-    println!("| Allocator | Allocated Slots | Used Tokens | Utilization | Internal Frag. | Allocated Bytes |");
+    println!(
+        "| Allocator | Allocated Slots | Used Tokens | Utilization | Internal Frag. | Allocated Bytes |"
+    );
     println!("| --- | ---: | ---: | ---: | ---: | ---: |");
 
     let n_layers = 12;
@@ -179,7 +352,8 @@ fn bench_kv_memory() -> Result<(), Box<dyn std::error::Error>> {
     let max_seq_len = 512;
     let block_size = 16;
 
-    let mut contig = ContiguousKvBaseline::new(n_layers, n_kv_heads, head_dim, max_seq_len, KvDtype::F16);
+    let mut contig =
+        ContiguousKvBaseline::new(n_layers, n_kv_heads, head_dim, max_seq_len, KvDtype::F16);
     let mut paged = PagedKvCache::new(KvCacheConfig {
         n_layers,
         n_kv_heads,
@@ -241,7 +415,9 @@ fn bench_prefix_cache() -> Result<(), Box<dyn std::error::Error>> {
     println!("## 4. Automatic Prefix Caching (APC)");
     println!("16 requests sharing a 128-token system prompt + 16-token unique query:");
     println!();
-    println!("| Prefix Cache | Total (ms) | Mean TTFT (ms) | Prefill Tokens Computed | Cached Tokens Skipped | Cache Hits |");
+    println!(
+        "| Prefix Cache | Total (ms) | Mean TTFT (ms) | Prefill Tokens Computed | Cached Tokens Skipped | Cache Hits |"
+    );
     println!("| --- | ---: | ---: | ---: | ---: | ---: |");
 
     let bytes = build_synthetic_llama_gguf(&SyntheticModelConfig::tiny(GgmlType::Q8_0))?;
@@ -334,7 +510,8 @@ fn bench_grammar_and_speculative() -> Result<(), Box<dyn std::error::Error>> {
     let tok = Tokenizer::from_gguf(&gguf)?;
     let draft = LlamaModel::from_gguf(gguf, ComputeBackend::Auto, 1)?;
     let target_bytes = build_synthetic_llama_gguf(&SyntheticModelConfig::tiny(GgmlType::Q8_0))?;
-    let target = LlamaModel::from_gguf(GgufFile::from_bytes(target_bytes)?, ComputeBackend::Auto, 1)?;
+    let target =
+        LlamaModel::from_gguf(GgufFile::from_bytes(target_bytes)?, ComputeBackend::Auto, 1)?;
 
     // Grammar masking microbenchmark
     let mut masker = GrammarMasker::from_tokenizer(&tok);
@@ -347,7 +524,7 @@ fn bench_grammar_and_speculative() -> Result<(), Box<dyn std::error::Error>> {
         "required": ["status", "count"],
         "additionalProperties": false
     });
-    let constraint = JsonConstraint::JsonSchema(SchemaNode::from_json_schema(&schema));
+    let constraint = JsonConstraint::JsonSchema(SchemaNode::from_json_schema(&schema)?);
     let fsm = JsonFsm::new(&constraint);
     let mut logits = vec![0.0f32; tok.vocab_size()];
     // Warm mask cache
@@ -402,8 +579,13 @@ fn bench_grammar_and_speculative() -> Result<(), Box<dyn std::error::Error>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("# `ferrite-llm` Benchmarks\n");
     println!("Measured via `cargo run --release -p ferrite-bench`.\n");
-    println!("Environment: Windows (`x86_64`), AVX2+FMA available: `{}`.\n", ComputeBackend::avx2_available());
+    println!(
+        "Environment: Windows (`x86_64`), AVX2+FMA available: `{}`.\n",
+        ComputeBackend::avx2_available()
+    );
     bench_matmul();
+    #[cfg(feature = "cubecl-wgpu")]
+    bench_cubecl_wgpu()?;
     bench_scheduler()?;
     bench_kv_memory()?;
     bench_prefix_cache()?;

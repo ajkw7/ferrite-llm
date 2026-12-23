@@ -187,11 +187,7 @@ impl SyntheticModelConfig {
 /// Built-in vocabulary containing special tokens, printable ASCII, JSON literals,
 /// and common English words so synthetic models work with BPE and JSON grammar decoding.
 pub fn synthetic_vocab() -> (Vec<String>, Vec<String>) {
-    let mut tokens: Vec<String> = vec![
-        "<unk>".to_string(),
-        "<s>".to_string(),
-        "</s>".to_string(),
-    ];
+    let mut tokens: Vec<String> = vec!["<unk>".to_string(), "<s>".to_string(), "</s>".to_string()];
     for ch in 32u8..=126u8 {
         tokens.push((ch as char).to_string());
     }
@@ -200,10 +196,45 @@ pub fn synthetic_vocab() -> (Vec<String>, Vec<String>) {
 
     // Common JSON and English tokens
     let extra = [
-        "true", "false", "null", "the", "and", "is", "to", "of", "in", "for", "with", "on", "at",
-        "be", "this", "that", "from", "by", "as", "an", "are", "it", "hello", "world", "rust",
-        "llm", "status", "ok", "result", "answer", "error", "name", "value", "score", "count",
-        "summary", "system", "user", "assistant",
+        "true",
+        "false",
+        "null",
+        "the",
+        "and",
+        "is",
+        "to",
+        "of",
+        "in",
+        "for",
+        "with",
+        "on",
+        "at",
+        "be",
+        "this",
+        "that",
+        "from",
+        "by",
+        "as",
+        "an",
+        "are",
+        "it",
+        "hello",
+        "world",
+        "rust",
+        "llm",
+        "status",
+        "ok",
+        "result",
+        "answer",
+        "error",
+        "name",
+        "value",
+        "score",
+        "count",
+        "summary",
+        "system",
+        "user",
+        "assistant",
     ];
     for w in extra {
         tokens.push(w.to_string());
@@ -237,19 +268,53 @@ pub fn build_synthetic_llama_gguf(cfg: &SyntheticModelConfig) -> Result<Vec<u8>,
     let kv_dim = cfg.n_kv_heads * head_dim;
 
     let mut w = GgufWriter::new(DEFAULT_ALIGNMENT);
-    w.add_metadata("general.architecture", MetadataValue::String("llama".into()));
+    w.add_metadata(
+        "general.architecture",
+        MetadataValue::String("llama".into()),
+    );
     w.add_metadata("general.name", MetadataValue::String(cfg.name.clone()));
-    w.add_metadata("general.alignment", MetadataValue::Uint32(DEFAULT_ALIGNMENT as u32));
-    w.add_metadata("llama.block_count", MetadataValue::Uint32(cfg.n_layers as u32));
-    w.add_metadata("llama.embedding_length", MetadataValue::Uint32(cfg.hidden_size as u32));
-    w.add_metadata("llama.attention.head_count", MetadataValue::Uint32(cfg.n_heads as u32));
-    w.add_metadata("llama.attention.head_count_kv", MetadataValue::Uint32(cfg.n_kv_heads as u32));
-    w.add_metadata("llama.attention.key_length", MetadataValue::Uint32(head_dim as u32));
-    w.add_metadata("llama.feed_forward_length", MetadataValue::Uint32(cfg.intermediate_size as u32));
-    w.add_metadata("llama.context_length", MetadataValue::Uint32(cfg.max_seq_len as u32));
+    w.add_metadata(
+        "general.alignment",
+        MetadataValue::Uint32(DEFAULT_ALIGNMENT as u32),
+    );
+    w.add_metadata(
+        "llama.block_count",
+        MetadataValue::Uint32(cfg.n_layers as u32),
+    );
+    w.add_metadata(
+        "llama.embedding_length",
+        MetadataValue::Uint32(cfg.hidden_size as u32),
+    );
+    w.add_metadata(
+        "llama.attention.head_count",
+        MetadataValue::Uint32(cfg.n_heads as u32),
+    );
+    w.add_metadata(
+        "llama.attention.head_count_kv",
+        MetadataValue::Uint32(cfg.n_kv_heads as u32),
+    );
+    w.add_metadata(
+        "llama.attention.key_length",
+        MetadataValue::Uint32(head_dim as u32),
+    );
+    w.add_metadata(
+        "llama.feed_forward_length",
+        MetadataValue::Uint32(cfg.intermediate_size as u32),
+    );
+    w.add_metadata(
+        "llama.context_length",
+        MetadataValue::Uint32(cfg.max_seq_len as u32),
+    );
     w.add_metadata("llama.rope.freq_base", MetadataValue::Float32(10_000.0));
-    w.add_metadata("llama.attention.layer_norm_rms_epsilon", MetadataValue::Float32(1e-5));
+    w.add_metadata(
+        "llama.attention.layer_norm_rms_epsilon",
+        MetadataValue::Float32(1e-5),
+    );
     w.add_metadata("tokenizer.ggml.model", MetadataValue::String("gpt2".into()));
+    w.add_metadata(
+        "tokenizer.ggml.pre",
+        MetadataValue::String("default".into()),
+    );
     w.add_metadata("tokenizer.ggml.bos_token_id", MetadataValue::Uint32(1));
     w.add_metadata("tokenizer.ggml.eos_token_id", MetadataValue::Uint32(2));
     w.add_metadata(
@@ -269,7 +334,7 @@ pub fn build_synthetic_llama_gguf(cfg: &SyntheticModelConfig) -> Result<Vec<u8>,
         "token_embd.weight",
         vec![cfg.hidden_size as u64, vocab_size as u64],
         GgmlType::F32,
-        encode_tensor(&embd, GgmlType::F32),
+        encode_tensor(&embd, GgmlType::F32)?,
     );
 
     for layer in 0..cfg.n_layers {
@@ -279,13 +344,13 @@ pub fn build_synthetic_llama_gguf(cfg: &SyntheticModelConfig) -> Result<Vec<u8>,
             format!("{p}.attn_norm.weight"),
             vec![cfg.hidden_size as u64],
             GgmlType::F32,
-            encode_tensor(&ones, GgmlType::F32),
+            encode_tensor(&ones, GgmlType::F32)?,
         );
         w.add_tensor(
             format!("{p}.ffn_norm.weight"),
             vec![cfg.hidden_size as u64],
             GgmlType::F32,
-            encode_tensor(&ones, GgmlType::F32),
+            encode_tensor(&ones, GgmlType::F32)?,
         );
 
         let scale_h = (1.0 / (cfg.hidden_size as f32).sqrt()) * 0.6;
@@ -303,43 +368,43 @@ pub fn build_synthetic_llama_gguf(cfg: &SyntheticModelConfig) -> Result<Vec<u8>,
             format!("{p}.attn_q.weight"),
             vec![cfg.hidden_size as u64, cfg.hidden_size as u64],
             cfg.quant_type,
-            encode_tensor(&wq, cfg.quant_type),
+            encode_tensor(&wq, cfg.quant_type)?,
         );
         w.add_tensor(
             format!("{p}.attn_k.weight"),
             vec![cfg.hidden_size as u64, kv_dim as u64],
             cfg.quant_type,
-            encode_tensor(&wk, cfg.quant_type),
+            encode_tensor(&wk, cfg.quant_type)?,
         );
         w.add_tensor(
             format!("{p}.attn_v.weight"),
             vec![cfg.hidden_size as u64, kv_dim as u64],
             cfg.quant_type,
-            encode_tensor(&wv, cfg.quant_type),
+            encode_tensor(&wv, cfg.quant_type)?,
         );
         w.add_tensor(
             format!("{p}.attn_output.weight"),
             vec![cfg.hidden_size as u64, cfg.hidden_size as u64],
             cfg.quant_type,
-            encode_tensor(&wo, cfg.quant_type),
+            encode_tensor(&wo, cfg.quant_type)?,
         );
         w.add_tensor(
             format!("{p}.ffn_gate.weight"),
             vec![cfg.hidden_size as u64, cfg.intermediate_size as u64],
             cfg.quant_type,
-            encode_tensor(&w_gate, cfg.quant_type),
+            encode_tensor(&w_gate, cfg.quant_type)?,
         );
         w.add_tensor(
             format!("{p}.ffn_up.weight"),
             vec![cfg.hidden_size as u64, cfg.intermediate_size as u64],
             cfg.quant_type,
-            encode_tensor(&w_up, cfg.quant_type),
+            encode_tensor(&w_up, cfg.quant_type)?,
         );
         w.add_tensor(
             format!("{p}.ffn_down.weight"),
             vec![cfg.intermediate_size as u64, cfg.hidden_size as u64],
             cfg.quant_type,
-            encode_tensor(&w_down, cfg.quant_type),
+            encode_tensor(&w_down, cfg.quant_type)?,
         );
     }
 
@@ -347,21 +412,21 @@ pub fn build_synthetic_llama_gguf(cfg: &SyntheticModelConfig) -> Result<Vec<u8>,
         "output_norm.weight",
         vec![cfg.hidden_size as u64],
         GgmlType::F32,
-        encode_tensor(&vec![1.0f32; cfg.hidden_size], GgmlType::F32),
+        encode_tensor(&vec![1.0f32; cfg.hidden_size], GgmlType::F32)?,
     );
     let out_w = rng.gen_vec(vocab_size * cfg.hidden_size, 0.08);
     w.add_tensor(
         "output.weight",
         vec![cfg.hidden_size as u64, vocab_size as u64],
         cfg.quant_type,
-        encode_tensor(&out_w, cfg.quant_type),
+        encode_tensor(&out_w, cfg.quant_type)?,
     );
 
     w.to_bytes()
 }
 
-fn encode_tensor(src: &[f32], ty: GgmlType) -> Vec<u8> {
-    match ty {
+fn encode_tensor(src: &[f32], ty: GgmlType) -> Result<Vec<u8>, GgufError> {
+    Ok(match ty {
         GgmlType::F32 => {
             let mut out = Vec::with_capacity(src.len() * 4);
             for &v in src {
@@ -421,7 +486,12 @@ fn encode_tensor(src: &[f32], ty: GgmlType) -> Vec<u8> {
             }
             out
         }
-    }
+        other => {
+            return Err(GgufError::UnsupportedGgmlType(format!(
+                "synthetic models cannot be written as {other}"
+            )));
+        }
+    })
 }
 
 struct SimpleRng(u64);

@@ -9,7 +9,12 @@ pub enum GgmlType {
     F32 = 0,
     F16 = 1,
     Q4_0 = 2,
+    Q5_0 = 6,
+    Q5_1 = 7,
     Q8_0 = 8,
+    Q4K = 12,
+    Q5K = 13,
+    Q6K = 14,
 }
 
 impl GgmlType {
@@ -18,7 +23,12 @@ impl GgmlType {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
             2 => Ok(Self::Q4_0),
+            6 => Ok(Self::Q5_0),
+            7 => Ok(Self::Q5_1),
             8 => Ok(Self::Q8_0),
+            12 => Ok(Self::Q4K),
+            13 => Ok(Self::Q5K),
+            14 => Ok(Self::Q6K),
             other => Err(GgufError::UnknownGgmlType(other)),
         }
     }
@@ -31,7 +41,8 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 => 1,
-            Self::Q4_0 | Self::Q8_0 => 32,
+            Self::Q4_0 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => 32,
+            Self::Q4K | Self::Q5K | Self::Q6K => 256,
         }
     }
 
@@ -42,6 +53,18 @@ impl GgmlType {
             Self::F16 => 2,
             // 2-byte f16 scale + 16 bytes packed 4-bit weights (32 elems)
             Self::Q4_0 => 18,
+            // 2-byte f16 scale + 4 bytes of high bits + 16 bytes of low nibbles
+            Self::Q5_0 => 22,
+            // As Q5_0, with a 2-byte f16 offset after the scale
+            Self::Q5_1 => 24,
+            // 2-byte f16 scale + 2-byte f16 offset scale + 12 bytes with 8 pairs of 6-bit scale and
+            // offset + 128 bytes of low nibbles (256 elems)
+            Self::Q4K => 144,
+            // As Q4_K, with 32 bytes of high bits before the nibbles
+            Self::Q5K => 176,
+            // 128 bytes of low nibbles + 64 bytes of high bit pairs + 16 signed i8 scales
+            // + 2-byte f16 scale (256 elems)
+            Self::Q6K => 210,
             // 2-byte f16 scale + 32 bytes signed i8 weights (32 elems)
             Self::Q8_0 => 34,
         }
@@ -72,7 +95,12 @@ impl fmt::Display for GgmlType {
             Self::F32 => write!(f, "F32"),
             Self::F16 => write!(f, "F16"),
             Self::Q4_0 => write!(f, "Q4_0"),
+            Self::Q5_0 => write!(f, "Q5_0"),
+            Self::Q5_1 => write!(f, "Q5_1"),
             Self::Q8_0 => write!(f, "Q8_0"),
+            Self::Q4K => write!(f, "Q4_K"),
+            Self::Q5K => write!(f, "Q5_K"),
+            Self::Q6K => write!(f, "Q6_K"),
         }
     }
 }
@@ -144,6 +172,13 @@ impl MetadataValue {
             Self::Float64(v) => Some(*v as f32),
             Self::Int32(v) => Some(*v as f32),
             Self::Uint32(v) => Some(*v as f32),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(v) => Some(*v),
             _ => None,
         }
     }

@@ -11,6 +11,11 @@ workspace = true
 name = "ferrite-bench"
 path = "src/main.rs"
 
+[features]
+default = []
+cubecl-wgpu = ["ferrite-core/cubecl-wgpu"]
+cubecl-cuda = ["ferrite-core/cubecl-cuda"]
+
 [dependencies]
 ferrite-core.workspace = true
 ferrite-engine.workspace = true

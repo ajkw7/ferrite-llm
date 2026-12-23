@@ -1,0 +1,79 @@
+name: benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_wgpu:
+        description: "Run ferrite-bench with --features cubecl-wgpu"
+        required: false
+        type: boolean
+        default: false
+      llama_cpp_ref:
+        description: "llama.cpp git ref to build llama-bench from"
+        required: false
+        type: string
+        default: master
+      model_q4_0:
+        description: "Optional path to a Q4_0 GGUF model on the runner"
+        required: false
+        type: string
+        default: ""
+      model_q8_0:
+        description: "Optional path to a Q8_0 GGUF model on the runner"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compare:
+    name: ferrite-bench vs llama-bench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake build-essential git
+
+      - name: Build ferrite-bench (release)
+        run: cargo build --release -p ferrite-bench
+
+      - name: Build llama.cpp (llama-bench)
+        env:
+          LLAMA_CPP_REF: ${{ inputs.llama_cpp_ref }}
+        run: |
+          git clone --depth 1 --branch "${LLAMA_CPP_REF}" https://github.com/ggml-org/llama.cpp.git "${RUNNER_TEMP}/llama.cpp"
+          cmake -S "${RUNNER_TEMP}/llama.cpp" -B "${RUNNER_TEMP}/llama.cpp/build" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build "${RUNNER_TEMP}/llama.cpp/build" --target llama-bench -j "$(nproc)"
+          echo "${RUNNER_TEMP}/llama.cpp/build/bin" >> "${GITHUB_PATH}"
+
+      - name: Run comparison benchmark
+        env:
+          ENABLE_WGPU: ${{ inputs.run_wgpu && '1' || '0' }}
+          MODEL_Q4_0: ${{ inputs.model_q4_0 }}
+          MODEL_Q8_0: ${{ inputs.model_q8_0 }}
+          OUTPUT_FILE: benchmarks/comparison_summary.md
+        run: |
+          chmod +x benchmarks/compare_llama_cpp.sh
+          bash benchmarks/compare_llama_cpp.sh
+
+      - name: Append summary to job step summary
+        run: cat benchmarks/comparison_summary.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload benchmark summary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-comparison-summary
+          path: benchmarks/comparison_summary.md
+          if-no-files-found: error

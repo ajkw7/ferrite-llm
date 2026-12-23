@@ -62,3 +62,35 @@ Environment: Windows (`x86_64`), release profile (`--release`), AVX2+FMA availab
 - **Automatic Prefix Caching**: On a shared 128-token system prompt workload across 16 requests, skips **1,920 / 2,304** prefill tokens (`83.3%`), cutting total wall time by **6.61x** and mean TTFT by **7.23x** (`398.19 ms -> 55.11 ms`).
 - **Continuous Batching & Chunked Prefill**: Reduces p99 TTFT at every concurrency level (`4`, `8`, `16`) and improves both p50 TTFT (`1350.0 -> 1233.5 ms`) and throughput (`104.1 -> 107.9 tok/s`) at concurrency `16`.
 - **Grammar Masking & Speculative Decoding**: Cached JSON Schema FSM masking adds only `0.18 µs/token`; Leviathan/Chen speculative decoding achieves `100.0%` acceptance (`4.80` tokens/target-step at `K=4`) when draft matches target.
+
+## 6. Head-to-Head Run (Updated Local CPU Release + CubeCL & `llama.cpp` Harness)
+
+Measured directly on Windows (`x86_64`, AVX2+FMA `true`, `--release`):
+
+| Format | Shape (rows x cols) | Scalar (ms) | AVX2 (ms) | Speedup | Bandwidth (GB/s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Q8_0 | 1024 x 1024 | 0.597 | 0.087 | 6.86x | 12.89 |
+| Q4_0 | 1024 x 1024 | 0.330 | 0.084 | 3.92x | 7.10 |
+| Q8_0 | 2048 x 2048 | 3.012 | 0.386 | 7.81x | 11.59 |
+| Q4_0 | 2048 x 2048 | 1.491 | 0.390 | 3.83x | 6.10 |
+| Q8_0 | 2048 x 5632 | 6.828 | 1.652 | 4.13x | 7.44 |
+| Q4_0 | 2048 x 5632 | 4.113 | 1.064 | 3.86x | 6.12 |
+
+- **Continuous Batching + Chunked Prefill (conc=16)**: `141.1 tok/s`, TTFT p50 `889.1 ms` vs `986.8 ms` sequential (`136.4 tok/s`).
+- **Automatic Prefix Caching (16 reqs, 128-tok shared prefix)**: `792.2 ms` vs `3,662.0 ms` (**4.62x** wall time, **5.15x** mean TTFT: `224.10 ms -> 43.55 ms`).
+- **JSON Schema Grammar Masking Overhead**: `0.19 µs/token` (cached state).
+
+### CubeCL `wgpu` & `llama.cpp` Comparison Harness
+
+- **CubeCL `wgpu`**: Enable the built-in benchmark section with:
+  ```sh
+  cargo run --release -p ferrite-bench --features cubecl-wgpu
+  ```
+  It automatically falls back with a clear message if no GPU adapter is available.
+- **`llama.cpp` (`llama-bench`)**: `llama-bench` was not installed on this local Windows machine. Run the reproducible comparison scripts or the GitHub Actions workflow [`.github/workflows/benchmarks.yml`](.github/workflows/benchmarks.yml) (`workflow_dispatch`):
+  ```sh
+  ./benchmarks/compare_llama_cpp.sh
+  ```
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File benchmarks/compare_llama_cpp.ps1
+  ```

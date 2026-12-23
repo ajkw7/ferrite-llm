@@ -2,14 +2,22 @@ use std::collections::HashMap;
 
 use ferrite_gguf::Tokenizer;
 
-use crate::fsm::JsonFsm;
+use crate::fsm::{JsonFsm, StateKey};
 
-/// Vocabulary token masker that caches valid-token lists per FSM state key
+/// Default for [`GrammarMasker::max_cache_bytes`]: thousands of masks for a vocabulary of 128k
+/// tokens, which take 16 KB each.
+const DEFAULT_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Vocabulary token masker that caches valid-token sets per FSM state
 /// to guarantee constrained JSON output with minimal per-token overhead.
 pub struct GrammarMasker {
     token_bytes: Vec<Vec<u8>>,
-    mask_cache: HashMap<u64, Vec<u32>>,
-    max_cache_entries: usize,
+    /// One bit per token. EOS is not part of it.
+    mask_cache: HashMap<StateKey, Vec<u64>>,
+    /// Memory used by `mask_cache`, approximately.
+    cache_bytes: usize,
+    /// The cache is emptied when it would grow beyond this.
+    pub(crate) max_cache_bytes: usize,
 }
 
 impl GrammarMasker {
@@ -17,59 +25,41 @@ impl GrammarMasker {
         let vocab_size = tokenizer.vocab_size();
         let mut token_bytes = Vec::with_capacity(vocab_size);
         for id in 0..vocab_size {
-            token_bytes.push(tokenizer.decode_token(id as u32).into_bytes());
+            token_bytes.push(tokenizer.token_bytes(id as u32));
         }
         Self {
             token_bytes,
             mask_cache: HashMap::new(),
-            max_cache_entries: 4096,
+            cache_bytes: 0,
+            max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
         }
     }
 
     /// Mask disallowed tokens in `logits` by setting them to `f32::NEG_INFINITY`.
-    /// `eos_id` is allowed if and only if `fsm.is_complete()`.
+    /// `eos_id` is allowed if and only if `fsm.can_end()`.
     pub fn apply_mask(&mut self, fsm: &JsonFsm, eos_id: u32, logits: &mut [f32]) {
         let key = fsm.state_key();
-        let allowed = if let Some(cached) = self.mask_cache.get(&key) {
-            cached
-        } else {
-            if self.mask_cache.len() >= self.max_cache_entries {
-                self.mask_cache.clear();
+        if let Some(cached) = self.mask_cache.get(&key) {
+            mask_logits(cached, fsm, eos_id, logits);
+            return;
+        }
+        let mut allowed = vec![0u64; self.token_bytes.len().div_ceil(64)];
+        for (id, bytes) in self.token_bytes.iter().enumerate() {
+            if !bytes.is_empty() && fsm.can_accept_bytes(bytes) {
+                allowed[id / 64] |= 1 << (id % 64);
             }
-            let mut valid = Vec::new();
-            for (id, bytes) in self.token_bytes.iter().enumerate() {
-                let tid = id as u32;
-                if tid == eos_id {
-                    if fsm.is_complete() {
-                        valid.push(tid);
-                    }
-                    continue;
-                }
-                if bytes.is_empty() {
-                    continue;
-                }
-                if fsm.can_accept_bytes(bytes) {
-                    valid.push(tid);
-                }
-            }
-            self.mask_cache.entry(key).or_insert(valid)
-        };
+        }
+        mask_logits(&allowed, fsm, eos_id, logits);
 
-        let mut keep = vec![false; logits.len()];
-        for &tid in allowed {
-            if let Some(slot) = keep.get_mut(tid as usize) {
-                *slot = true;
-            }
+        // Twice the key, because the table has free slots.
+        let bytes = 2 * key.bytes() + allowed.len() * size_of::<u64>();
+        if self.cache_bytes + bytes > self.max_cache_bytes {
+            self.mask_cache = HashMap::new();
+            self.cache_bytes = 0;
         }
-        if fsm.is_complete()
-            && let Some(slot) = keep.get_mut(eos_id as usize)
-        {
-            *slot = true;
-        }
-        for (logit, ok) in logits.iter_mut().zip(keep) {
-            if !ok {
-                *logit = f32::NEG_INFINITY;
-            }
+        if bytes <= self.max_cache_bytes {
+            self.mask_cache.insert(key, allowed);
+            self.cache_bytes += bytes;
         }
     }
 
@@ -78,5 +68,25 @@ impl GrammarMasker {
             .get(id as usize)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_usage(&self) -> (usize, usize) {
+        (self.mask_cache.len(), self.cache_bytes)
+    }
+}
+
+fn mask_logits(allowed: &[u64], fsm: &JsonFsm, eos_id: u32, logits: &mut [f32]) {
+    for (id, logit) in logits.iter_mut().enumerate() {
+        let ok = if id == eos_id as usize {
+            fsm.can_end()
+        } else {
+            allowed
+                .get(id / 64)
+                .is_some_and(|w| w >> (id % 64) & 1 == 1)
+        };
+        if !ok {
+            *logit = f32::NEG_INFINITY;
+        }
     }
 }

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ferrite-gguf",
     "crates/ferrite-kv",
+    "crates/ferrite-cubecl",
     "crates/ferrite-core",
     "crates/ferrite-grammar",
     "crates/ferrite-engine",
@@ -22,6 +23,10 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 half = "2"
 memmap2 = "0.9"
+# `unstable_machinery` (the tokenizer, used by chat_guard.rs) may change in any minor version.
+minijinja = { version = "~3.1.0", default-features = false, features = ["adjacent_loop_items", "builtins", "fuel", "json", "loop_controls", "macros", "std_collections", "unstable_machinery"] }
+minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -37,6 +42,7 @@ axum = "0.8"
 
 ferrite-gguf = { path = "crates/ferrite-gguf" }
 ferrite-kv = { path = "crates/ferrite-kv" }
+ferrite-cubecl = { path = "crates/ferrite-cubecl" }
 ferrite-core = { path = "crates/ferrite-core" }
 ferrite-grammar = { path = "crates/ferrite-grammar" }
 ferrite-engine = { path = "crates/ferrite-engine" }

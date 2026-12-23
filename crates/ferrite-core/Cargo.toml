@@ -10,11 +10,17 @@ workspace = true
 [features]
 default = []
 wgpu-backend = ["dep:wgpu", "dep:bytemuck"]
+cubecl-wgpu = ["dep:ferrite-cubecl", "ferrite-cubecl/wgpu"]
+cubecl-cuda = ["dep:ferrite-cubecl", "ferrite-cubecl/cuda"]
 
 [dependencies]
 bytemuck = { workspace = true, optional = true }
+ferrite-cubecl = { workspace = true, optional = true }
 ferrite-gguf.workspace = true
 ferrite-kv.workspace = true
 half.workspace = true
 thiserror.workspace = true
 wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

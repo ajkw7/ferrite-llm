@@ -10,6 +10,9 @@ struct Params {
 @group(0) @binding(2) var<storage, read> x_vec: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out_vec: array<f32>;
 
+// Rows go along x and then y, which can count to 65535 each; vectors go along z.
+const ROWS_X: u32 = 32768u;
+
 var<workgroup> wg_sum: array<f32, 64>;
 
 fn read_byte(byte_idx: u32) -> u32 {
@@ -36,11 +39,12 @@ fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row = wid.y * ROWS_X + wid.x;
     if (row >= params.rows) {
         return;
     }
     let tid = lid.x;
+    let vec_base = wid.z * params.cols;
     let row_byte_base = row * params.blocks_per_row * 34u;
     var acc: f32 = 0.0;
 
@@ -51,7 +55,7 @@ fn main(
         }
         let block_off = row_byte_base + b * 34u;
         let scale = read_f16_le(block_off);
-        let x_base = b * 32u;
+        let x_base = vec_base + b * 32u;
         var bsum: f32 = 0.0;
         for (var i: u32 = 0u; i < 32u; i = i + 1u) {
             bsum = bsum + read_i8(block_off + 2u + i) * x_vec[x_base + i];
@@ -76,6 +80,6 @@ fn main(
     }
 
     if (tid == 0u) {
-        out_vec[row] = wg_sum[0];
+        out_vec[wid.z * params.rows + row] = wg_sum[0];
     }
 }

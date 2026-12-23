@@ -5,11 +5,13 @@ use std::time::Instant;
 use ferrite_core::{BatchToken, CoreError, LlamaModel};
 use ferrite_gguf::Tokenizer;
 use ferrite_grammar::{GrammarMasker, JsonFsm};
-use ferrite_kv::{BlockTable, KvCacheError, PagedKvCache};
+use ferrite_kv::{BlockTable, KvCacheError, PagedKvCache, PrefixMatch};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
+use crate::draft::{DraftModel, DraftState, SamplingState, mask_logits};
 use crate::metrics::MetricsRegistry;
+use crate::output::OutputText;
 use crate::sampler::{Rng, SamplingParams, sample_token};
 
 pub type RequestId = String;
@@ -56,6 +58,20 @@ pub enum EngineError {
     #[error("KV-cache error: {0}")]
     KvCache(#[from] KvCacheError),
 
+    #[error("prompt is empty")]
+    EmptyPrompt,
+
+    #[error(
+        "this server can process at most {limit} tokens per request, but the request needs {requested} (prompt plus max_tokens)"
+    )]
+    RequestTooLarge { requested: usize, limit: usize },
+
+    #[error("the server is busy: its request queue is full, try again later")]
+    QueueFull,
+
+    #[error("the draft model does not fit the model: {0}")]
+    DraftVocabulary(String),
+
     #[error("engine scheduler channel closed")]
     EngineClosed,
 }
@@ -85,18 +101,21 @@ pub struct Sequence {
     pub id: RequestId,
     pub prompt_tokens: Vec<u32>,
     pub output_tokens: Vec<u32>,
-    pub output_text: String,
+    pub output_text: OutputText,
     pub num_computed_tokens: usize,
     pub cached_prompt_tokens: usize,
     pub params: SamplingParams,
     pub rng: Rng,
     pub block_table: BlockTable,
+    pub draft: DraftState,
     pub fsm: Option<JsonFsm>,
     pub tx: mpsc::UnboundedSender<StreamEvent>,
     pub created_at: Instant,
     pub first_token_at: Option<Instant>,
     pub last_token_at: Option<Instant>,
     pub preemptions: u32,
+    /// Place in the engine's bounded queue; given back just before the final event is sent.
+    pub queue_slot: Option<OwnedSemaphorePermit>,
 }
 
 impl Sequence {
@@ -112,18 +131,20 @@ impl Sequence {
             id,
             prompt_tokens,
             output_tokens: Vec::new(),
-            output_text: String::new(),
+            output_text: OutputText::default(),
             num_computed_tokens: 0,
             cached_prompt_tokens: 0,
             params,
             rng,
             block_table: BlockTable::new(),
+            draft: DraftState::default(),
             fsm,
             tx,
             created_at: Instant::now(),
             first_token_at: None,
             last_token_at: None,
             preemptions: 0,
+            queue_slot: None,
         }
     }
 
@@ -139,8 +160,14 @@ impl Sequence {
         }
     }
 
+    /// True while more than the newest token still has to be computed. A preempted request
+    /// re-enters prefill over its prompt *and* the tokens it already generated.
     pub fn is_prefill(&self) -> bool {
-        self.num_computed_tokens < self.prompt_tokens.len()
+        if self.output_tokens.is_empty() {
+            self.num_computed_tokens < self.prompt_tokens.len()
+        } else {
+            self.num_computed_tokens + 1 < self.total_tokens()
+        }
     }
 }
 
@@ -152,8 +179,117 @@ pub struct StepSummary {
     pub preempted: usize,
     pub completed: usize,
     pub cancelled: usize,
+    pub failed: usize,
     pub running_after: usize,
     pub waiting_after: usize,
+}
+
+/// Check that a request can be computed within `limit` tokens.
+pub(crate) fn check_request_size(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    limit: usize,
+) -> Result<(), EngineError> {
+    if prompt_tokens == 0 {
+        return Err(EngineError::EmptyPrompt);
+    }
+    let requested = prompt_tokens.saturating_add(max_tokens);
+    if requested > limit {
+        return Err(EngineError::RequestTooLarge { requested, limit });
+    }
+    Ok(())
+}
+
+/// Return everything a request holds, then report the error to its client.
+fn fail_sequence(kv_cache: &mut PagedKvCache, seq: &mut Sequence, message: &str) {
+    tracing::error!("request {} failed: {message}", seq.id);
+    kv_cache.free_table(&mut seq.block_table);
+    seq.queue_slot = None;
+    let _ = seq.tx.send(StreamEvent::Error(message.to_string()));
+}
+
+/// Append a sampled token to a request and send it to the client, with the final event if the
+/// request ends with it. Returns true in that case. `remaining` counts this token and those that
+/// follow it from the same step.
+fn emit_token(
+    seq: &mut Sequence,
+    next_tok: u32,
+    remaining: usize,
+    tokenizer: &Tokenizer,
+    metrics: &MetricsRegistry,
+) -> bool {
+    let now = Instant::now();
+    let is_first = seq.first_token_at.is_none();
+    if is_first {
+        seq.first_token_at = Some(now);
+        seq.last_token_at = Some(now);
+        metrics.observe_ttft(now.duration_since(seq.created_at).as_secs_f64());
+    } else if let Some(prev) = seq.last_token_at {
+        // Tokens found in one step share the time since the last one.
+        let interval = now.duration_since(prev) / remaining as u32;
+        metrics.observe_tpot(interval.as_secs_f64());
+        seq.last_token_at = Some(prev + interval);
+    }
+
+    let mut finish_reason: Option<FinishReason> = None;
+
+    if tokenizer.is_stop_token(next_tok) {
+        finish_reason = Some(FinishReason::Stop);
+        let text = seq.output_text.finish();
+        if !text.is_empty() {
+            let _ = seq.tx.send(StreamEvent::Token {
+                token_id: next_tok,
+                text,
+            });
+        }
+    } else {
+        let bytes = tokenizer.token_bytes(next_tok);
+        if let Some(fsm) = &mut seq.fsm {
+            let _ = fsm.advance_bytes(&bytes);
+            if fsm.is_complete() {
+                finish_reason = Some(FinishReason::Stop);
+            }
+        }
+        seq.output_tokens.push(next_tok);
+        metrics
+            .tokens_generated_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        let (mut text, stopped) = seq.output_text.push(&bytes, &seq.params.stop_sequences);
+        if stopped {
+            finish_reason = Some(FinishReason::Stop);
+        }
+        if finish_reason.is_none() && seq.output_tokens.len() >= seq.params.max_tokens {
+            finish_reason = Some(FinishReason::Length);
+        }
+        if finish_reason.is_some() && !stopped {
+            text.push_str(&seq.output_text.finish());
+        }
+        // One event per token; its text may be empty while characters are held back.
+        let _ = seq.tx.send(StreamEvent::Token {
+            token_id: next_tok,
+            text,
+        });
+    }
+
+    if let Some(reason) = finish_reason {
+        let ttft_ms = seq
+            .first_token_at
+            .map(|t| t.duration_since(seq.created_at).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let total_ms = now.duration_since(seq.created_at).as_secs_f64() * 1000.0;
+        // A client that has seen `Done` can count on the slot being free.
+        seq.queue_slot = None;
+        let _ = seq.tx.send(StreamEvent::Done {
+            finish_reason: reason,
+            prompt_tokens: seq.prompt_tokens.len(),
+            cached_prompt_tokens: seq.cached_prompt_tokens,
+            completion_tokens: seq.output_tokens.len(),
+            ttft_ms,
+            total_ms,
+        });
+    }
+    finish_reason.is_some()
 }
 
 /// Continuous / iteration-level batching scheduler with chunked prefill,
@@ -165,6 +301,7 @@ pub struct Scheduler {
     cancelled: HashSet<RequestId>,
     pub kv_cache: PagedKvCache,
     masker: Option<GrammarMasker>,
+    draft: Option<DraftModel>,
 }
 
 impl Scheduler {
@@ -176,12 +313,59 @@ impl Scheduler {
             cancelled: HashSet::new(),
             kv_cache,
             masker: None,
+            draft: None,
         }
     }
 
-    pub fn add_request(&mut self, seq: Sequence, metrics: &MetricsRegistry) {
+    /// Use speculative decoding with this draft model.
+    pub fn with_draft(mut self, draft: Option<DraftModel>) -> Self {
+        self.draft = draft;
+        self
+    }
+
+    pub fn draft(&self) -> Option<&DraftModel> {
+        self.draft.as_ref()
+    }
+
+    /// Return the blocks a request holds in both KV pools.
+    fn release(&mut self, seq: &mut Sequence) {
+        self.kv_cache.free_table(&mut seq.block_table);
+        if let Some(draft) = &mut self.draft {
+            draft.release(&mut seq.draft);
+        }
+    }
+
+    pub fn add_request(&mut self, mut seq: Sequence, metrics: &MetricsRegistry) {
         metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        // A request that can never fit would block the queue forever.
+        let limit = self.kv_cache.config().total_token_slots();
+        if let Err(err) = check_request_size(seq.prompt_tokens.len(), seq.params.max_tokens, limit)
+        {
+            fail_sequence(&mut self.kv_cache, &mut seq, &err.to_string());
+            return;
+        }
         self.waiting.push_back(seq);
+    }
+
+    /// Fail every running request and return its KV blocks. For an error that belongs to no single
+    /// request; [`Self::step`] itself fails only the request that caused an error.
+    pub fn fail_running(&mut self, message: &str) {
+        for mut seq in std::mem::take(&mut self.running) {
+            self.release(&mut seq);
+            fail_sequence(&mut self.kv_cache, &mut seq, message);
+        }
+    }
+
+    /// Fail one running request while a step is being planned, keeping `scheduled` in line with
+    /// the shifted `running` indices.
+    fn fail_at(&mut self, idx: usize, message: &str, scheduled: &mut Vec<(usize, usize, bool)>) {
+        let mut seq = self.running.remove(idx);
+        self.release(&mut seq);
+        fail_sequence(&mut self.kv_cache, &mut seq, message);
+        scheduled.retain(|s| s.0 != idx);
+        for s in scheduled.iter_mut().filter(|s| s.0 > idx) {
+            s.0 -= 1;
+        }
     }
 
     pub fn cancel_request(&mut self, id: &str) {
@@ -192,7 +376,24 @@ impl Scheduler {
         !self.waiting.is_empty() || !self.running.is_empty()
     }
 
-    /// Execute one scheduler iteration (prefill/decode interleaving).
+    /// Return the newest running request to the front of the queue and release its KV blocks.
+    fn preempt_newest(&mut self, summary: &mut StepSummary, metrics: &MetricsRegistry) {
+        let Some(mut victim) = self.running.pop() else {
+            return;
+        };
+        self.release(&mut victim);
+        victim.num_computed_tokens = 0;
+        victim.cached_prompt_tokens = 0;
+        victim.preemptions += 1;
+        self.waiting.push_front(victim);
+        summary.preempted += 1;
+        metrics
+            .requests_preempted_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Execute one scheduler iteration (prefill/decode interleaving). An error caused by one
+    /// request is sent to that request only; the others go on.
     pub fn step(
         &mut self,
         model: &LlamaModel,
@@ -202,88 +403,58 @@ impl Scheduler {
         let mut summary = StepSummary::default();
         let bs = self.kv_cache.config().block_size;
 
-        // 1. Reclaim cancelled requests immediately.
-        if !self.cancelled.is_empty() {
-            let mut kept_waiting = VecDeque::with_capacity(self.waiting.len());
-            while let Some(seq) = self.waiting.pop_front() {
-                if self.cancelled.remove(&seq.id) {
-                    summary.cancelled += 1;
-                    metrics
-                        .requests_cancelled_total
-                        .fetch_add(1, Ordering::Relaxed);
-                } else {
-                    kept_waiting.push_back(seq);
-                }
-            }
-            self.waiting = kept_waiting;
+        // 1. Reclaim cancelled requests and those whose receiver was dropped, queued or running.
+        // In place: the queue can be long, and this runs for every token.
+        let queued = self.waiting.len();
+        let cancelled = &self.cancelled;
+        self.waiting
+            .retain(|seq| !cancelled.contains(&seq.id) && !seq.tx.is_closed());
+        summary.cancelled += queued - self.waiting.len();
 
-            let mut kept_running = Vec::with_capacity(self.running.len());
-            for mut seq in self.running.drain(..) {
-                if self.cancelled.remove(&seq.id) {
-                    self.kv_cache.free_table(&mut seq.block_table);
-                    summary.cancelled += 1;
-                    metrics
-                        .requests_cancelled_total
-                        .fetch_add(1, Ordering::Relaxed);
-                } else {
-                    kept_running.push(seq);
-                }
-            }
-            self.running = kept_running;
-        }
-
-        // Also drop any running/waiting sequence whose receiver was dropped.
         let mut kept_running = Vec::with_capacity(self.running.len());
-        for mut seq in self.running.drain(..) {
-            if seq.tx.is_closed() {
-                self.kv_cache.free_table(&mut seq.block_table);
+        for mut seq in std::mem::take(&mut self.running) {
+            if self.cancelled.contains(&seq.id) || seq.tx.is_closed() {
+                self.release(&mut seq);
                 summary.cancelled += 1;
-                metrics
-                    .requests_cancelled_total
-                    .fetch_add(1, Ordering::Relaxed);
             } else {
                 kept_running.push(seq);
             }
         }
         self.running = kept_running;
+        self.cancelled.clear();
+        metrics
+            .requests_cancelled_total
+            .fetch_add(summary.cancelled as u64, Ordering::Relaxed);
 
         // 2. Admit waiting requests up to `max_num_seqs` when capacity permits.
         while self.running.len() < self.cfg.max_num_seqs {
             let Some(mut seq) = self.waiting.pop_front() else {
                 break;
             };
-            if seq.tx.is_closed() {
-                summary.cancelled += 1;
-                metrics
-                    .requests_cancelled_total
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
+            let mut m = PrefixMatch::default();
             if self.cfg.enable_prefix_cache && self.kv_cache.config().enable_prefix_cache {
-                let m = self.kv_cache.match_prefix(&seq.prompt_tokens);
-                // Keep at least 1 token un-cached so we always compute logits for the first output token.
-                if m.num_cached_tokens < seq.prompt_tokens.len() && m.num_cached_tokens > 0 {
-                    seq.block_table = m.table;
-                    seq.num_computed_tokens = m.num_cached_tokens;
-                    seq.cached_prompt_tokens = m.num_cached_tokens;
-                } else {
-                    let mut tmp = m.table;
-                    self.kv_cache.free_table(&mut tmp);
-                }
+                // At least one token must be computed to get logits, so a fully cached prompt is
+                // matched without its last block, unless generated tokens follow it (preemption).
+                let limit = seq
+                    .prompt_tokens
+                    .len()
+                    .min(seq.total_tokens().saturating_sub(1));
+                m = self.kv_cache.match_prefix(&seq.prompt_tokens[..limit]);
             }
-            let initial_need = seq.num_computed_tokens + 1;
+            let initial_need = m.num_cached_tokens + 1;
             if self
                 .kv_cache
-                .ensure_capacity(&mut seq.block_table, initial_need)
+                .ensure_capacity(&mut m.table, initial_need)
                 .is_err()
             {
                 // Cannot admit yet — put back at front and break.
-                self.kv_cache.free_table(&mut seq.block_table);
-                seq.num_computed_tokens = 0;
-                seq.cached_prompt_tokens = 0;
+                self.kv_cache.undo_match(m);
                 self.waiting.push_front(seq);
                 break;
             }
+            seq.block_table = m.table;
+            seq.num_computed_tokens = m.num_cached_tokens;
+            seq.cached_prompt_tokens = m.num_cached_tokens;
             self.running.push(seq);
         }
 
@@ -313,25 +484,15 @@ impl Scheduler {
                     Err(KvCacheError::OutOfBlocks { .. }) => {
                         // Preempt the newest running sequence to relieve KV pressure.
                         if self.running.len() > 1 {
-                            let victim_idx = self.running.len() - 1;
-                            let mut victim = self.running.remove(victim_idx);
-                            self.kv_cache.free_table(&mut victim.block_table);
-                            victim.num_computed_tokens = 0;
-                            victim.cached_prompt_tokens = 0;
-                            victim.preemptions += 1;
-                            self.waiting.push_front(victim);
-                            summary.preempted += 1;
-                            metrics
-                                .requests_preempted_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            if victim_idx < i {
-                                i = i.saturating_sub(1);
-                            }
+                            self.preempt_newest(&mut summary, metrics);
                             continue;
                         }
                         break;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        self.fail_at(i, &e.to_string(), &mut scheduled_indices);
+                        summary.failed += 1;
+                    }
                 }
             } else {
                 i += 1;
@@ -342,8 +503,8 @@ impl Scheduler {
         let mut prefill_i = 0;
         while prefill_i < self.running.len() && budget > 0 {
             if self.running[prefill_i].is_prefill() {
-                let remaining =
-                    self.running[prefill_i].prompt_tokens.len() - self.running[prefill_i].num_computed_tokens;
+                let remaining = self.running[prefill_i].total_tokens()
+                    - self.running[prefill_i].num_computed_tokens;
                 let max_chunk = if self.cfg.enable_chunked_prefill {
                     self.cfg.prefill_chunk_size.max(1).min(budget)
                 } else {
@@ -360,22 +521,27 @@ impl Scheduler {
                         budget -= chunk;
                     }
                     Err(KvCacheError::OutOfBlocks { .. }) => {
-                        if self.running.len() > 1 && prefill_i > 0 {
-                            let mut victim = self.running.remove(prefill_i);
-                            self.kv_cache.free_table(&mut victim.block_table);
-                            victim.num_computed_tokens = 0;
-                            victim.cached_prompt_tokens = 0;
-                            victim.preemptions += 1;
-                            self.waiting.push_front(victim);
-                            summary.preempted += 1;
-                            metrics
-                                .requests_preempted_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            continue;
+                        // Older requests take blocks from the newest one, so the oldest always
+                        // progresses. The newest itself just waits for blocks.
+                        let newest = self.running.len() - 1;
+                        if prefill_i == newest {
+                            break;
                         }
-                        break;
+                        self.preempt_newest(&mut summary, metrics);
+                        // Only the last index was removed; drop its slot if it had one.
+                        scheduled_indices.retain(|&(idx, count, _)| {
+                            if idx == newest {
+                                budget += count;
+                            }
+                            idx != newest
+                        });
+                        continue;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        self.fail_at(prefill_i, &e.to_string(), &mut scheduled_indices);
+                        summary.failed += 1;
+                        continue;
+                    }
                 }
             }
             prefill_i += 1;
@@ -383,21 +549,98 @@ impl Scheduler {
 
         // 4. Execute forward pass for each scheduled slice and collect emitted tokens.
         let mut completed_ids = Vec::new();
-        let eos_id = tokenizer.eos_token_id();
+        let mut failed_ids: HashSet<RequestId> = HashSet::new();
 
-        for (run_idx, count, is_decode) in scheduled_indices {
-            if run_idx >= self.running.len() {
-                continue;
-            }
+        'scheduled: for (run_idx, count, is_decode) in scheduled_indices {
             let seq = &mut self.running[run_idx];
             let start_pos = seq.num_computed_tokens;
             let mut produced_logits: Option<Vec<f32>> = None;
 
+            if is_decode && let Some(draft) = &mut self.draft {
+                let limit = draft
+                    .max_tokens()
+                    .min(budget)
+                    // The target model adds a token to the accepted ones.
+                    .min(
+                        seq.params
+                            .max_tokens
+                            .saturating_sub(seq.output_tokens.len() + 1),
+                    );
+                if draft.catch_up(seq, self.cfg.prefill_chunk_size.max(1)) && limit > 0 {
+                    let known = seq.total_tokens();
+                    let proposal = draft.propose(seq, limit, &mut self.masker, tokenizer);
+                    let count = 1 + proposal.tokens.len();
+                    // Speculation takes free blocks only, never those of another request.
+                    let missing = (start_pos + count)
+                        .div_ceil(bs)
+                        .saturating_sub(seq.block_table.blocks.len());
+                    let stats = self.kv_cache.stats();
+                    let fits = missing <= stats.free_blocks + stats.cached_evictable_blocks;
+                    if count > 1 && fits {
+                        let mut fed = vec![seq.token_at(start_pos)];
+                        fed.extend(&proposal.tokens);
+                        let result = self
+                            .kv_cache
+                            .ensure_capacity(&mut seq.block_table, start_pos + count)
+                            .map_err(EngineError::from)
+                            .and_then(|()| {
+                                let table = &mut seq.block_table;
+                                Ok(model.forward_sequence(
+                                    &fed,
+                                    start_pos,
+                                    table,
+                                    &mut self.kv_cache,
+                                )?)
+                            });
+                        let logits = match result {
+                            Ok(logits) => logits,
+                            Err(err) => {
+                                draft.release(&mut seq.draft);
+                                fail_sequence(&mut self.kv_cache, seq, &err.to_string());
+                                failed_ids.insert(seq.id.clone());
+                                summary.failed += 1;
+                                continue 'scheduled;
+                            }
+                        };
+                        let mut rng = seq.rng.clone();
+                        let sampling = SamplingState::of(seq);
+                        let (tokens, accepted) = proposal.verify(
+                            logits,
+                            sampling,
+                            &mut rng,
+                            &mut self.masker,
+                            tokenizer,
+                        );
+                        seq.rng = rng;
+                        self.kv_cache
+                            .truncate(&mut seq.block_table, known + accepted);
+                        draft.truncate(&mut seq.draft, known + accepted);
+                        seq.num_computed_tokens = known + accepted;
+                        budget -= proposal.tokens.len();
+                        summary.scheduled_tokens += count;
+                        summary.decode_tokens += count;
+                        metrics
+                            .speculative_proposed_tokens_total
+                            .fetch_add(proposal.tokens.len() as u64, Ordering::Relaxed);
+                        metrics
+                            .speculative_accepted_tokens_total
+                            .fetch_add(accepted as u64, Ordering::Relaxed);
+                        for (i, token) in tokens.iter().enumerate() {
+                            if emit_token(seq, *token, tokens.len() - i, tokenizer, metrics) {
+                                completed_ids.push(seq.id.clone());
+                                break;
+                            }
+                        }
+                        continue 'scheduled;
+                    }
+                    draft.truncate(&mut seq.draft, known - 1);
+                }
+            }
+
             for step_off in 0..count {
                 let pos = start_pos + step_off;
                 let tok = seq.token_at(pos);
-                let is_last_prompt = !is_decode && pos + 1 == seq.prompt_tokens.len();
-                let need_logits = is_decode || is_last_prompt;
+                let need_logits = pos + 1 == seq.total_tokens();
 
                 let mut batch = [BatchToken {
                     token_id: tok,
@@ -405,7 +648,19 @@ impl Scheduler {
                     block_table: &mut seq.block_table,
                     compute_logits: need_logits,
                 }];
-                let outs = model.forward_batch(&mut batch, &mut self.kv_cache)?;
+                let outs = match model.forward_batch(&mut batch, &mut self.kv_cache) {
+                    Ok(outs) => outs,
+                    Err(err) => {
+                        let message = EngineError::from(err).to_string();
+                        if let Some(draft) = &mut self.draft {
+                            draft.release(&mut seq.draft);
+                        }
+                        fail_sequence(&mut self.kv_cache, seq, &message);
+                        failed_ids.insert(seq.id.clone());
+                        summary.failed += 1;
+                        continue 'scheduled;
+                    }
+                };
                 if let Some(logits) = outs.into_iter().next().flatten() {
                     produced_logits = Some(logits);
                 }
@@ -428,6 +683,9 @@ impl Scheduler {
             }
 
             seq.num_computed_tokens += count;
+            if !is_decode && let Some(draft) = &mut self.draft {
+                draft.catch_up(seq, count);
+            }
             summary.scheduled_tokens += count;
             if is_decode {
                 summary.decode_tokens += count;
@@ -440,89 +698,28 @@ impl Scheduler {
 
             // Sample next token if logits were produced.
             if let Some(mut logits) = produced_logits {
-                if let Some(fsm) = &seq.fsm {
-                    let masker = self
-                        .masker
-                        .get_or_insert_with(|| GrammarMasker::from_tokenizer(tokenizer));
-                    masker.apply_mask(fsm, eos_id, &mut logits);
-                }
-
-                let (next_tok, _) =
+                mask_logits(seq.fsm.as_ref(), &mut logits, &mut self.masker, tokenizer);
+                let (token, _) =
                     sample_token(&mut logits, &seq.params, &seq.output_tokens, &mut seq.rng);
-                let now = Instant::now();
-                let is_first = seq.first_token_at.is_none();
-                if is_first {
-                    seq.first_token_at = Some(now);
-                    metrics.observe_ttft(now.duration_since(seq.created_at).as_secs_f64());
-                } else if let Some(prev) = seq.last_token_at {
-                    metrics.observe_tpot(now.duration_since(prev).as_secs_f64());
-                }
-                seq.last_token_at = Some(now);
-
-                let piece = tokenizer.decode_token(next_tok);
-                let mut finish_reason: Option<FinishReason> = None;
-
-                if next_tok == eos_id {
-                    finish_reason = Some(FinishReason::Stop);
-                } else {
-                    if let Some(fsm) = &mut seq.fsm {
-                        let _ = fsm.advance_bytes(piece.as_bytes());
-                        if fsm.is_complete() {
-                            finish_reason = Some(FinishReason::Stop);
-                        }
+                let tokens = [token];
+                for (i, token) in tokens.iter().enumerate() {
+                    if emit_token(seq, *token, tokens.len() - i, tokenizer, metrics) {
+                        completed_ids.push(seq.id.clone());
+                        break;
                     }
-                    seq.output_tokens.push(next_tok);
-                    seq.output_text.push_str(&piece);
-                    metrics
-                        .tokens_generated_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    let _ = seq.tx.send(StreamEvent::Token {
-                        token_id: next_tok,
-                        text: piece,
-                    });
-
-                    if finish_reason.is_none()
-                        && seq
-                            .params
-                            .stop_sequences
-                            .iter()
-                            .any(|s| !s.is_empty() && seq.output_text.ends_with(s))
-                    {
-                        finish_reason = Some(FinishReason::Stop);
-                    }
-                    if finish_reason.is_none() && seq.output_tokens.len() >= seq.params.max_tokens {
-                        finish_reason = Some(FinishReason::Length);
-                    }
-                }
-
-                if let Some(reason) = finish_reason {
-                    let ttft_ms = seq
-                        .first_token_at
-                        .map(|t| t.duration_since(seq.created_at).as_secs_f64() * 1000.0)
-                        .unwrap_or(0.0);
-                    let total_ms = now.duration_since(seq.created_at).as_secs_f64() * 1000.0;
-                    let _ = seq.tx.send(StreamEvent::Done {
-                        finish_reason: reason,
-                        prompt_tokens: seq.prompt_tokens.len(),
-                        cached_prompt_tokens: seq.cached_prompt_tokens,
-                        completion_tokens: seq.output_tokens.len(),
-                        ttft_ms,
-                        total_ms,
-                    });
-                    completed_ids.push(seq.id.clone());
                 }
             }
         }
 
-        // 5. Free KV blocks for completed sequences.
-        if !completed_ids.is_empty() {
+        // 5. Free KV blocks for completed sequences and drop failed ones, which hold none.
+        if !completed_ids.is_empty() || !failed_ids.is_empty() {
             let done_set: HashSet<String> = completed_ids.into_iter().collect();
             let mut still_running = Vec::with_capacity(self.running.len());
-            for mut seq in self.running.drain(..) {
+            for mut seq in std::mem::take(&mut self.running) {
                 if done_set.contains(&seq.id) {
-                    self.kv_cache.free_table(&mut seq.block_table);
+                    self.release(&mut seq);
                     summary.completed += 1;
-                } else {
+                } else if !failed_ids.contains(&seq.id) {
                     still_running.push(seq);
                 }
             }
@@ -531,7 +728,11 @@ impl Scheduler {
 
         summary.running_after = self.running.len();
         summary.waiting_after = self.waiting.len();
-        metrics.update_kv_stats(&self.kv_cache.stats(), self.running.len(), self.waiting.len());
+        metrics.update_kv_stats(
+            &self.kv_cache.stats(),
+            self.running.len(),
+            self.waiting.len(),
+        );
         Ok(summary)
     }
 }
