@@ -26,10 +26,12 @@ impl BlockTable {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PrefixMatch {
     pub table: BlockTable,
     pub num_cached_tokens: usize,
+    /// Whether the lookup ended at a block that is not cached.
+    pub missed: bool,
 }
 
 struct BlockMeta {
@@ -50,6 +52,7 @@ pub struct PagedKvCache {
     active_tokens_total: usize,
     prefix_hits: u64,
     prefix_misses: u64,
+    pending_cow_copies: Vec<(BlockId, BlockId)>,
 }
 
 impl PagedKvCache {
@@ -77,6 +80,7 @@ impl PagedKvCache {
             active_tokens_total: 0,
             prefix_hits: 0,
             prefix_misses: 0,
+            pending_cow_copies: Vec::new(),
         }
     }
 
@@ -153,14 +157,12 @@ impl PagedKvCache {
 
     /// Look up the longest contiguous prefix of full blocks already cached for `prompt_tokens`.
     pub fn match_prefix(&mut self, prompt_tokens: &[u32]) -> PrefixMatch {
-        let mut table = BlockTable::new();
         if !self.cfg.enable_prefix_cache || prompt_tokens.len() < self.cfg.block_size {
-            return PrefixMatch {
-                table,
-                num_cached_tokens: 0,
-            };
+            return PrefixMatch::default();
         }
 
+        let mut table = BlockTable::new();
+        let mut missed = false;
         let bs = self.cfg.block_size;
         let full_chunks = prompt_tokens.len() / bs;
         let mut parent_hash: Option<BlockHash> = None;
@@ -183,6 +185,7 @@ impl PagedKvCache {
                 parent_hash = Some(h);
             } else {
                 self.prefix_misses += 1;
+                missed = true;
                 break;
             }
         }
@@ -191,7 +194,15 @@ impl PagedKvCache {
         PrefixMatch {
             table,
             num_cached_tokens,
+            missed,
         }
+    }
+
+    /// Give back a match that could not be used. The lookup will be repeated, so it does not count.
+    pub fn undo_match(&mut self, mut m: PrefixMatch) {
+        self.prefix_hits -= m.table.sealed_blocks as u64;
+        self.prefix_misses -= u64::from(m.missed);
+        self.free_table(&mut m.table);
     }
 
     /// Ensure `table` owns enough physical blocks to store `needed_tokens`.
@@ -221,12 +232,14 @@ impl PagedKvCache {
         logical_block_idx: usize,
         chunk_tokens: &[u32],
     ) -> Result<BlockHash, KvCacheError> {
-        let current_phys = *table.blocks.get(logical_block_idx).ok_or(
-            KvCacheError::InvalidLogicalBlock {
-                logical_idx: logical_block_idx,
-                table_len: table.blocks.len(),
-            },
-        )?;
+        let current_phys =
+            *table
+                .blocks
+                .get(logical_block_idx)
+                .ok_or(KvCacheError::InvalidLogicalBlock {
+                    logical_idx: logical_block_idx,
+                    table_len: table.blocks.len(),
+                })?;
         let h = compute_block_hash(table.last_hash, chunk_tokens);
 
         if self.cfg.enable_prefix_cache {
@@ -256,20 +269,54 @@ impl PagedKvCache {
         table: &mut BlockTable,
         logical_block_idx: usize,
     ) -> Result<BlockId, KvCacheError> {
-        let old_id = *table.blocks.get(logical_block_idx).ok_or(
-            KvCacheError::InvalidLogicalBlock {
-                logical_idx: logical_block_idx,
-                table_len: table.blocks.len(),
-            },
-        )?;
+        let old_id =
+            *table
+                .blocks
+                .get(logical_block_idx)
+                .ok_or(KvCacheError::InvalidLogicalBlock {
+                    logical_idx: logical_block_idx,
+                    table_len: table.blocks.len(),
+                })?;
         if self.meta[old_id as usize].ref_count <= 1 {
             return Ok(old_id);
         }
         let new_id = self.allocate_physical_block()?;
         self.pool.copy_block(old_id, new_id);
+        self.pending_cow_copies.push((old_id, new_id));
         table.blocks[logical_block_idx] = new_id;
         self.release_physical_block(old_id);
         Ok(new_id)
+    }
+
+    /// Drain pending Copy-on-Write `(src_block, dst_block)` copies so a device-resident
+    /// KV pool can mirror them on GPU.
+    pub fn take_cow_copies(&mut self) -> Vec<(BlockId, BlockId)> {
+        std::mem::take(&mut self.pending_cow_copies)
+    }
+
+    /// Resolve `(phys_id, slot)` for `pos` and run layer-0 Copy-on-Write if the block is shared,
+    /// without writing to the CPU [`PhysicalBlockPool`].
+    pub fn reserve_kv_pos(
+        &mut self,
+        table: &mut BlockTable,
+        layer: usize,
+        pos: usize,
+    ) -> Result<(BlockId, usize), KvCacheError> {
+        let bs = self.cfg.block_size;
+        let logical_idx = pos / bs;
+        let slot = pos % bs;
+        let phys_id = if layer == 0 {
+            self.cow_if_shared(table, logical_idx)?
+        } else {
+            *table
+                .blocks
+                .get(logical_idx)
+                .ok_or(KvCacheError::InvalidLogicalBlock {
+                    logical_idx,
+                    table_len: table.blocks.len(),
+                })?
+        };
+        Ok((phys_id, slot))
     }
 
     /// Write K and V for a token at logical position `pos` into `table`.
@@ -281,19 +328,7 @@ impl PagedKvCache {
         k: &[f32],
         v: &[f32],
     ) -> Result<(), KvCacheError> {
-        let bs = self.cfg.block_size;
-        let logical_idx = pos / bs;
-        let slot = pos % bs;
-        let phys_id = if layer == 0 {
-            self.cow_if_shared(table, logical_idx)?
-        } else {
-            *table.blocks.get(logical_idx).ok_or(
-                KvCacheError::InvalidLogicalBlock {
-                    logical_idx,
-                    table_len: table.blocks.len(),
-                },
-            )?
-        };
+        let (phys_id, slot) = self.reserve_kv_pos(table, layer, pos)?;
         self.pool.write_kv(phys_id, layer, slot, k, v);
         Ok(())
     }
@@ -354,8 +389,11 @@ impl PagedKvCache {
         } else {
             0.0
         };
-        let bytes_per_token =
-            self.cfg.n_layers * 2 * self.cfg.n_kv_heads * self.cfg.head_dim * self.cfg.dtype.elem_bytes();
+        let bytes_per_token = self.cfg.n_layers
+            * 2
+            * self.cfg.n_kv_heads
+            * self.cfg.head_dim
+            * self.cfg.dtype.elem_bytes();
 
         KvCacheStats {
             total_blocks,

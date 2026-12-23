@@ -10,6 +10,15 @@ use crate::types::{GgmlType, MetadataValue, TensorInfo, align_up};
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 pub const DEFAULT_ALIGNMENT: usize = 32;
 
+/// Largest tensor rank in GGML (`GGML_MAX_DIMS`).
+const MAX_DIMS: usize = 4;
+/// Nesting limit for metadata arrays; model files use at most one level.
+const MAX_ARRAY_DEPTH: usize = 8;
+/// Smallest encoding of a metadata entry: key length, value type, one-byte value.
+const MIN_METADATA_BYTES: usize = 8 + 4 + 1;
+/// Smallest encoding of a tensor entry: name length, rank, type, offset.
+const MIN_TENSOR_INFO_BYTES: usize = 8 + 4 + 4 + 8;
+
 enum Backing {
     Mmap(Mmap),
     Owned(Vec<u8>),
@@ -66,24 +75,33 @@ impl GgufFile {
             return Err(GgufError::UnsupportedVersion(version));
         }
 
-        let tensor_count = usize::try_from(cursor.read_u64()?)
-            .map_err(|_| GgufError::Overflow("tensor_count"))?;
+        let tensor_count =
+            usize::try_from(cursor.read_u64()?).map_err(|_| GgufError::Overflow("tensor_count"))?;
         let metadata_count = usize::try_from(cursor.read_u64()?)
             .map_err(|_| GgufError::Overflow("metadata_kv_count"))?;
 
+        cursor.check_count(metadata_count, MIN_METADATA_BYTES, "metadata entries")?;
         let mut metadata = HashMap::with_capacity(metadata_count);
         for _ in 0..metadata_count {
             let key = cursor.read_string()?;
             let val_type = cursor.read_u32()?;
-            let val = cursor.read_metadata_value(val_type)?;
+            let val = cursor.read_metadata_value(val_type, 0)?;
             metadata.insert(key, val);
         }
 
+        cursor.check_count(tensor_count, MIN_TENSOR_INFO_BYTES, "tensor entries")?;
         let mut tensors = Vec::with_capacity(tensor_count);
         let mut tensor_index = HashMap::with_capacity(tensor_count);
         for i in 0..tensor_count {
             let name = cursor.read_string()?;
             let n_dims = cursor.read_u32()? as usize;
+            if n_dims > MAX_DIMS {
+                return Err(GgufError::InvalidTensorShape {
+                    name,
+                    dims: Vec::new(),
+                    reason: format!("{n_dims} dimensions (at most {MAX_DIMS})"),
+                });
+            }
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
                 dims.push(cursor.read_u64()?);
@@ -107,8 +125,17 @@ impl GgufFile {
 
         let file_len = backing.as_slice().len();
         for info in &tensors {
-            let rel_offset = usize::try_from(info.offset)
-                .map_err(|_| GgufError::Overflow("tensor offset"))?;
+            // Quantized blocks never span rows.
+            let row = info.dims.first().copied().unwrap_or(1);
+            if info.dims.contains(&0) || !row.is_multiple_of(info.ggml_type.block_size() as u64) {
+                return Err(GgufError::InvalidTensorShape {
+                    name: info.name.clone(),
+                    dims: info.dims.clone(),
+                    reason: format!("not valid for type {}", info.ggml_type),
+                });
+            }
+            let rel_offset =
+                usize::try_from(info.offset).map_err(|_| GgufError::Overflow("tensor offset"))?;
             let abs_offset = tensor_data_offset
                 .checked_add(rel_offset)
                 .ok_or(GgufError::Overflow("tensor absolute offset"))?;
@@ -190,12 +217,13 @@ impl GgufFile {
             .checked_add(size)
             .ok_or(GgufError::Overflow("tensor end offset"))?;
         let data = self.backing.as_slice();
-        data.get(start..end).ok_or_else(|| GgufError::TensorOutOfBounds {
-            name: name.to_string(),
-            offset: start,
-            size,
-            file_len: data.len(),
-        })
+        data.get(start..end)
+            .ok_or_else(|| GgufError::TensorOutOfBounds {
+                name: name.to_string(),
+                offset: start,
+                size,
+                file_len: data.len(),
+            })
     }
 }
 
@@ -210,16 +238,26 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_bytes(&mut self, len: usize, what: &'static str) -> Result<&'a [u8], GgufError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(GgufError::Overflow(what))?;
+        let end = self.pos.checked_add(len).ok_or(GgufError::Overflow(what))?;
         let slice = self
             .data
             .get(self.pos..end)
             .ok_or(GgufError::UnexpectedEof(what))?;
         self.pos = end;
         Ok(slice)
+    }
+
+    /// Reject an entry count that cannot fit in the rest of the file, before allocating for it.
+    fn check_count(
+        &self,
+        count: usize,
+        min_entry_bytes: usize,
+        what: &'static str,
+    ) -> Result<(), GgufError> {
+        if count > (self.data.len() - self.pos) / min_entry_bytes {
+            return Err(GgufError::UnexpectedEof(what));
+        }
+        Ok(())
     }
 
     fn read_u8(&mut self) -> Result<u8, GgufError> {
@@ -273,13 +311,17 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_string(&mut self) -> Result<String, GgufError> {
-        let len = usize::try_from(self.read_u64()?)
-            .map_err(|_| GgufError::Overflow("string length"))?;
+        let len =
+            usize::try_from(self.read_u64()?).map_err(|_| GgufError::Overflow("string length"))?;
         let bytes = self.read_bytes(len, "string")?;
         Ok(String::from_utf8(bytes.to_vec())?)
     }
 
-    fn read_metadata_value(&mut self, val_type: u32) -> Result<MetadataValue, GgufError> {
+    fn read_metadata_value(
+        &mut self,
+        val_type: u32,
+        depth: usize,
+    ) -> Result<MetadataValue, GgufError> {
         match val_type {
             0 => Ok(MetadataValue::Uint8(self.read_u8()?)),
             1 => Ok(MetadataValue::Int8(self.read_i8()?)),
@@ -291,12 +333,15 @@ impl<'a> Cursor<'a> {
             7 => Ok(MetadataValue::Bool(self.read_u8()? != 0)),
             8 => Ok(MetadataValue::String(self.read_string()?)),
             9 => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    return Err(GgufError::NestingTooDeep(MAX_ARRAY_DEPTH));
+                }
                 let elem_type = self.read_u32()?;
                 let count = usize::try_from(self.read_u64()?)
                     .map_err(|_| GgufError::Overflow("array length"))?;
                 let mut items = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
-                    items.push(self.read_metadata_value(elem_type)?);
+                    items.push(self.read_metadata_value(elem_type, depth + 1)?);
                 }
                 Ok(MetadataValue::Array(items))
             }

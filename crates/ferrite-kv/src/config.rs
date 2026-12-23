@@ -32,7 +32,12 @@ pub struct KvCacheConfig {
 impl KvCacheConfig {
     /// Bytes consumed per physical KV block across all layers (both K and V).
     pub fn bytes_per_block(&self) -> usize {
-        self.n_layers * 2 * self.n_kv_heads * self.block_size * self.head_dim * self.dtype.elem_bytes()
+        self.n_layers
+            * 2
+            * self.n_kv_heads
+            * self.block_size
+            * self.head_dim
+            * self.dtype.elem_bytes()
     }
 
     /// Total pre-allocated KV pool memory in bytes.
@@ -52,7 +57,10 @@ pub enum KvCacheError {
     OutOfBlocks { total: usize, active: usize },
 
     #[error("invalid block index {logical_idx} (table len={table_len})")]
-    InvalidLogicalBlock { logical_idx: usize, table_len: usize },
+    InvalidLogicalBlock {
+        logical_idx: usize,
+        table_len: usize,
+    },
 
     #[error("invalid position {pos} for block_size={block_size}")]
     InvalidPosition { pos: usize, block_size: usize },

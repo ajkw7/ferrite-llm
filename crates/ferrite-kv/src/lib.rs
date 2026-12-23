@@ -184,7 +184,11 @@ mod tests {
                 KvDtype::F16 => 1e-3,
             };
             for (a, b) in paged_out.iter().zip(dense_out.iter()) {
-                assert!((a - b).abs() < tol, "dtype={dtype:?} diff={}", (a - b).abs());
+                assert!(
+                    (a - b).abs() < tol,
+                    "dtype={dtype:?} diff={}",
+                    (a - b).abs()
+                );
             }
         }
         Ok(())

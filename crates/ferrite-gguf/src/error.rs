@@ -32,6 +32,29 @@ pub enum GgufError {
     #[error("invalid metadata value for key '{key}': {reason}")]
     InvalidMetadata { key: String, reason: String },
 
+    #[error("unsupported model architecture: '{0}' (supported: llama, qwen2)")]
+    UnsupportedArchitecture(String),
+
+    #[error(
+        "unsupported RoPE scaling: {0} (supported: 'linear' and the Llama 3.1 'rope_freqs.weight' tensor)"
+    )]
+    UnsupportedRopeScaling(String),
+
+    #[error(
+        "unsupported pre-tokenizer '{0}' in 'tokenizer.ggml.pre': text would be split into the wrong tokens"
+    )]
+    UnsupportedPreTokenizer(String),
+
+    #[error("tensor '{name}' has an invalid shape {dims:?}: {reason}")]
+    InvalidTensorShape {
+        name: String,
+        dims: Vec<u64>,
+        reason: String,
+    },
+
+    #[error("GGUF metadata arrays are nested more than {0} levels deep")]
+    NestingTooDeep(usize),
+
     #[error("tensor not found: {0}")]
     TensorNotFound(String),
 

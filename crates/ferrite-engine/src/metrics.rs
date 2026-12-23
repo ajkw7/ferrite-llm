@@ -102,8 +102,10 @@ impl MetricsRegistry {
     }
 
     pub fn update_kv_stats(&self, stats: &KvCacheStats, running: usize, waiting: usize) {
-        self.requests_running.store(running as u64, Ordering::Relaxed);
-        self.requests_waiting.store(waiting as u64, Ordering::Relaxed);
+        self.requests_running
+            .store(running as u64, Ordering::Relaxed);
+        self.requests_waiting
+            .store(waiting as u64, Ordering::Relaxed);
         self.kv_blocks_total
             .store(stats.total_blocks as u64, Ordering::Relaxed);
         self.kv_blocks_used

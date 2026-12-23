@@ -62,3 +62,71 @@ Environment: Windows (`x86_64`), release profile (`--release`), AVX2+FMA availab
 - **Automatic Prefix Caching**: On a shared 128-token system prompt workload across 16 requests, skips **1,920 / 2,304** prefill tokens (`83.3%`), cutting total wall time by **6.61x** and mean TTFT by **7.23x** (`398.19 ms -> 55.11 ms`).
 - **Continuous Batching & Chunked Prefill**: Reduces p99 TTFT at every concurrency level (`4`, `8`, `16`) and improves both p50 TTFT (`1350.0 -> 1233.5 ms`) and throughput (`104.1 -> 107.9 tok/s`) at concurrency `16`.
 - **Grammar Masking & Speculative Decoding**: Cached JSON Schema FSM masking adds only `0.18 µs/token`; Leviathan/Chen speculative decoding achieves `100.0%` acceptance (`4.80` tokens/target-step at `K=4`) when draft matches target.
+
+## 6. Head-to-Head Run (Updated Local CPU Release + CubeCL & `llama.cpp` Harness)
+
+Measured directly on Windows (`x86_64`, AVX2+FMA `true`, `--release`):
+
+| Format | Shape (rows x cols) | Scalar (ms) | AVX2 (ms) | Speedup | Bandwidth (GB/s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Q8_0 | 1024 x 1024 | 0.597 | 0.087 | 6.86x | 12.89 |
+| Q4_0 | 1024 x 1024 | 0.330 | 0.084 | 3.92x | 7.10 |
+| Q8_0 | 2048 x 2048 | 3.012 | 0.386 | 7.81x | 11.59 |
+| Q4_0 | 2048 x 2048 | 1.491 | 0.390 | 3.83x | 6.10 |
+| Q8_0 | 2048 x 5632 | 6.828 | 1.652 | 4.13x | 7.44 |
+| Q4_0 | 2048 x 5632 | 4.113 | 1.064 | 3.86x | 6.12 |
+
+- **Continuous Batching + Chunked Prefill (conc=16)**: `141.1 tok/s`, TTFT p50 `889.1 ms` vs `986.8 ms` sequential (`136.4 tok/s`).
+- **Automatic Prefix Caching (16 reqs, 128-tok shared prefix)**: `792.2 ms` vs `3,662.0 ms` (**4.62x** wall time, **5.15x** mean TTFT: `224.10 ms -> 43.55 ms`).
+- **JSON Schema Grammar Masking Overhead**: `0.19 µs/token` (cached state).
+
+### CubeCL GPU (`wgpu` & `cuda`) & `llama.cpp` Comparison Harness
+
+Measured via `cargo run --release -p ferrite-bench --features cubecl-wgpu` on Windows (`x86_64`, AVX2+FMA `true`, device `cubecl-wgpu (wgpu<wgsl>)`; GPU matmul timing includes kernel launch + host readback):
+
+#### Quantized Matmul on CubeCL `wgpu` (Decode `n=1` & Prefill `n=32`)
+
+| Format | Shape (rows x cols) | n_tokens | Scalar (ms) | AVX2 (ms) | GPU (ms) | GPU vs AVX2 | GPU BW (GB/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 1024 x 1024 | 1 | 0.660 | 0.116 | 0.423 | 0.27x | 2.65 |
+| Q8_0 | 1024 x 1024 | 32 | 22.346 | 3.108 | 4.118 | 0.75x | 0.33 |
+| Q4_0 | 1024 x 1024 | 1 | 0.731 | 0.193 | 0.567 | 0.34x | 1.05 |
+| Q4_0 | 1024 x 1024 | 32 | 13.671 | 4.092 | 4.445 | 0.92x | 0.19 |
+| Q8_0 | 2048 x 2048 | 1 | 2.902 | 0.646 | 1.210 | 0.53x | 3.70 |
+| Q8_0 | 2048 x 2048 | 32 | 91.205 | 15.531 | 6.104 | 2.54x | 0.82 |
+| Q4_0 | 2048 x 2048 | 1 | 1.819 | 0.661 | 0.500 | 1.32x | 4.76 |
+| Q4_0 | 2048 x 2048 | 32 | 54.652 | 15.909 | 3.205 | 4.96x | 0.90 |
+| Q8_0 | 2048 x 5632 | 1 | 7.080 | 1.228 | 0.922 | 1.33x | 13.32 |
+| Q8_0 | 2048 x 5632 | 32 | 244.681 | 43.522 | 13.559 | 3.21x | 0.98 |
+| Q4_0 | 2048 x 5632 | 1 | 4.391 | 1.219 | 0.645 | 1.89x | 10.11 |
+| Q4_0 | 2048 x 5632 | 32 | 141.412 | 44.335 | 10.948 | 4.05x | 0.68 |
+
+#### Whole-Model Prefill & Decode on CubeCL `wgpu` (Synthetic `small`, `prompt=64`, `decode=32`)
+
+| Format | Backend | Prefill (tok/s) | Decode (tok/s) | TTFT (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Q8_0 | CPU Auto | 3054.0 | 152.4 | 20.96 |
+| Q8_0 | CubeCL wgpu | 6608.8 | 236.8 | 9.68 |
+| Q4_0 | CPU Auto | 3869.8 | 168.0 | 16.54 |
+| Q4_0 | CubeCL wgpu | 8406.0 | 318.4 | 7.61 |
+
+- **CubeCL `wgpu` / `cuda` benchmarks**: `ferrite-bench` supports both `--features cubecl-wgpu` and `--features cubecl-cuda` (automatically skipping with a clear message if no usable GPU/CUDA adapter is available):
+  ```sh
+  cargo run --release -p ferrite-bench --features cubecl-wgpu
+  cargo run --release -p ferrite-bench --features cubecl-cuda
+  ```
+- **NVIDIA Nsight profiling (`cubecl-cuda`)**: See [docs/NSIGHT_PROFILING.md](docs/NSIGHT_PROFILING.md) for `nsys` timeline and `ncu` kernel bandwidth/occupancy profiling workflows.
+- **CubeCL parity tests**:
+  ```sh
+  cargo test -p ferrite-cubecl --features wgpu
+  cargo test -p ferrite-core --features cubecl-wgpu --test cubecl
+  cargo test -p ferrite-cubecl --features cuda
+  cargo test -p ferrite-core --features cubecl-cuda --test cubecl
+  ```
+- **`llama.cpp` (`llama-bench`)**: `llama-bench` was not installed on this local Windows machine. Run the reproducible comparison scripts or the GitHub Actions workflow [`.github/workflows/benchmarks.yml`](.github/workflows/benchmarks.yml) (`workflow_dispatch`):
+  ```sh
+  ./benchmarks/compare_llama_cpp.sh
+  ```
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File benchmarks/compare_llama_cpp.ps1
+  ```
