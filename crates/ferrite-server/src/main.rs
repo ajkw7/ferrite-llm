@@ -60,7 +60,7 @@ struct Args {
     #[arg(long, default_value_t = 4)]
     threads: usize,
 
-    /// Compute backend: auto | scalar | avx2 | wgpu | cubecl-wgpu | cubecl-cuda.
+    /// Compute backend: auto | scalar | avx2 | cubecl-wgpu | cubecl-cuda.
     #[arg(long, default_value = "auto", value_parser = parse_backend)]
     backend: ComputeBackend,
 
@@ -122,10 +122,6 @@ fn parse_backend(value: &str) -> Result<ComputeBackend, String> {
         "auto" => Ok(ComputeBackend::Auto),
         "scalar" => Ok(ComputeBackend::Scalar),
         "avx2" => Ok(ComputeBackend::Avx2),
-        #[cfg(feature = "wgpu-backend")]
-        "wgpu" => Ok(ComputeBackend::Wgpu),
-        #[cfg(not(feature = "wgpu-backend"))]
-        "wgpu" => Err("this needs a build with `--features wgpu-backend`".to_string()),
         #[cfg(feature = "cubecl-wgpu")]
         "cubecl-wgpu" => Ok(ComputeBackend::CubeclWgpu),
         #[cfg(not(feature = "cubecl-wgpu"))]
@@ -134,19 +130,20 @@ fn parse_backend(value: &str) -> Result<ComputeBackend, String> {
         "cubecl-cuda" => Ok(ComputeBackend::CubeclCuda),
         #[cfg(not(feature = "cubecl-cuda"))]
         "cubecl-cuda" => Err("this needs a build with `--features cubecl-cuda`".to_string()),
-        _ => Err(
-            "valid values are auto, scalar, avx2, wgpu, cubecl-wgpu and cubecl-cuda".to_string(),
-        ),
+        _ => Err("valid values are auto, scalar, avx2, cubecl-wgpu and cubecl-cuda".to_string()),
     }
 }
 
 /// What to print for an error that ends the server.
 fn describe(err: &(dyn std::error::Error + 'static)) -> String {
     match err.downcast_ref() {
-        #[cfg(feature = "wgpu-backend")]
-        Some(CoreError::NoGpu) => "--backend wgpu found no usable GPU. Check that the graphics \
-                driver supports Vulkan, DirectX 12 or Metal, or use the CPU with --backend auto."
-            .to_string(),
+        #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
+        Some(CoreError::Cube(ferrite_core::ferrite_cubecl::CubeError::NoDevice(msg))) => {
+            format!(
+                "No usable GPU found ({msg}). Check that the graphics driver supports Vulkan, \
+                 DirectX 12, Metal or CUDA, or use the CPU with --backend auto."
+            )
+        }
         Some(CoreError::MissingCpuFeatures(missing)) => format!(
             "--backend avx2 needs a CPU with AVX2 and FMA, and this one has no {}. Use --backend \
              auto, which picks the fastest kernels the CPU can run.",
@@ -158,11 +155,7 @@ fn describe(err: &(dyn std::error::Error + 'static)) -> String {
 
 /// Log how much of a model is on the GPU. Returns `false` if the GPU was asked for but none of the
 /// weights can be used there.
-#[cfg(any(
-    feature = "wgpu-backend",
-    feature = "cubecl-wgpu",
-    feature = "cubecl-cuda"
-))]
+#[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
 fn uses_gpu_if_asked(model: &LlamaModel) -> bool {
     let Some((gpu, on_gpu, total)) = model.gpu() else {
         return true;
@@ -229,11 +222,7 @@ fn load_draft(
     let gguf = GgufFile::open(path)?;
     DraftModel::check_vocabulary(&Tokenizer::from_gguf(&gguf)?, target)?;
     let model = LlamaModel::from_gguf(gguf, backend, args.threads)?;
-    #[cfg(any(
-        feature = "wgpu-backend",
-        feature = "cubecl-wgpu",
-        feature = "cubecl-cuda"
-    ))]
+    #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
     if !uses_gpu_if_asked(&model) {
         tracing::warn!("the draft model runs on the CPU: the GPU supports none of its weights");
     }
@@ -295,15 +284,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let model = LlamaModel::from_gguf(gguf, backend, args.threads)?;
     let mc = model.config();
-    #[cfg(any(
-        feature = "wgpu-backend",
-        feature = "cubecl-wgpu",
-        feature = "cubecl-cuda"
-    ))]
+    #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
     if !uses_gpu_if_asked(&model) {
         return Err(
-            "--backend wgpu supports none of this model's weights, so all of it would run \
-                    on the CPU. Use --backend auto, or weights in Q8_0, Q4_0, Q4_K, Q5_K or Q6_K."
+            "the selected GPU backend supports none of this model's weights, so all of it would \
+             run on the CPU. Use --backend auto."
                 .into(),
         );
     }
@@ -375,12 +360,12 @@ mod tests {
         assert!(error(&["--quant", "q4_k"]).contains("q8_0, q4_0, f16 and f32"));
         assert!(
             error(&["--backend", "cuda"])
-                .contains("auto, scalar, avx2, wgpu, cubecl-wgpu and cubecl-cuda")
+                .contains("auto, scalar, avx2, cubecl-wgpu and cubecl-cuda")
         );
-        let wgpu = error(&["--backend", "wgpu"]);
+        let cubecl_wgpu = error(&["--backend", "cubecl-wgpu"]);
         assert_eq!(
-            wgpu.contains("--features wgpu-backend"),
-            !cfg!(feature = "wgpu-backend")
+            cubecl_wgpu.contains("--features cubecl-wgpu"),
+            !cfg!(feature = "cubecl-wgpu")
         );
         for quant in ["q8_0", "Q4_0", "f16", "F32"] {
             assert_eq!(error(&["--quant", quant, "--backend", "AVX2"]), "");
@@ -462,10 +447,13 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "wgpu-backend")]
+    #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
     #[test]
     fn a_missing_gpu_is_explained() {
-        let err: Box<dyn std::error::Error> = CoreError::NoGpu.into();
+        let err: Box<dyn std::error::Error> = CoreError::Cube(
+            ferrite_core::ferrite_cubecl::CubeError::NoDevice("test".to_string()),
+        )
+        .into();
         assert!(describe(err.as_ref()).contains("--backend auto"));
     }
 }

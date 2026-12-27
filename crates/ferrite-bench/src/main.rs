@@ -156,6 +156,84 @@ fn time_cpu_matmul(
 }
 
 #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
+fn synthetic_quant_bytes(
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut seed = 0x1337_u32;
+    let total_elems = rows
+        .checked_mul(cols)
+        .ok_or("quantized matrix dimensions overflow")?;
+    let mut bytes: Vec<u8> = (0..ty.byte_size_for_elements(total_elems)?)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let scales: &[(usize, u16)] = match ty {
+        GgmlType::Q4K | GgmlType::Q5K => &[(0, 0x0C00), (2, 0x0C00)],
+        GgmlType::Q6K => &[(208, 0x0400)],
+        GgmlType::Q5_0 => &[(0, 0x1400)],
+        GgmlType::Q5_1 => &[(0, 0x1400), (2, 0x1400)],
+        _ => &[],
+    };
+    if !scales.is_empty() {
+        for block in bytes.chunks_mut(ty.type_size()) {
+            for &(at, bits) in scales {
+                block[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+#[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
+fn build_synthetic_q4_k_m_gguf(
+    cfg: &SyntheticModelConfig,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use ferrite_gguf::GgufWriter;
+
+    let src = GgufFile::from_bytes(build_synthetic_llama_gguf(cfg)?)?;
+    let mut writer = GgufWriter::default();
+    for (k, v) in src.metadata() {
+        writer.add_metadata(k.clone(), v.clone());
+    }
+    let mut seed = 1u32;
+    for t in src.tensors() {
+        let raw = src.tensor_data(&t.name)?.to_vec();
+        if t.dims.len() < 2 {
+            writer.add_tensor(t.name.clone(), t.dims.clone(), t.ggml_type, raw);
+            continue;
+        }
+        let ty = match t.name.as_str() {
+            "output.weight" => GgmlType::Q6K,
+            n if n.contains("attn_v") || n.contains("ffn_down") => GgmlType::Q6K,
+            n if n.contains("ffn_up") => GgmlType::Q5_0,
+            _ => GgmlType::Q4K,
+        };
+        let mut bytes: Vec<u8> = (0..ty.byte_size_for_elements(t.element_count()?)?)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let scales: &[(usize, u16)] = match ty {
+            GgmlType::Q4K => &[(0, 0x0C00), (2, 0x0C00)],
+            GgmlType::Q6K => &[(208, 0x0400)],
+            _ => &[(0, 0x1400)],
+        };
+        for block in bytes.chunks_mut(ty.type_size()) {
+            for &(at, bits) in scales {
+                block[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        writer.add_tensor(t.name.clone(), t.dims.clone(), ty, bytes);
+    }
+    Ok(writer.to_bytes()?)
+}
+
+#[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
 fn bench_cubecl_matmul(
     target: &CubeBenchTarget,
     avx2_ok: bool,
@@ -194,10 +272,21 @@ fn bench_cubecl_matmul(
         let w_f32: Vec<f32> = (0..(rows * cols))
             .map(|i| ((i as f32) * 0.007).sin() * 0.5)
             .collect();
-        let weights = [
+        let mut weights = vec![
             ("Q8_0", GgmlType::Q8_0, quantize_q8_0(&w_f32)),
             ("Q4_0", GgmlType::Q4_0, quantize_q4_0(&w_f32)),
         ];
+        if (rows, cols) == (2048, 5632) {
+            for (label, ty) in [
+                ("Q5_0", GgmlType::Q5_0),
+                ("Q5_1", GgmlType::Q5_1),
+                ("Q4_K", GgmlType::Q4K),
+                ("Q5_K", GgmlType::Q5K),
+                ("Q6_K", GgmlType::Q6K),
+            ] {
+                weights.push((label, ty, synthetic_quant_bytes(ty, rows, cols)?));
+            }
+        }
 
         for (label, ty, encoded) in &weights {
             let w_gpu = CubeWeight::upload(&client, *ty, encoded, rows, cols)?;
@@ -343,8 +432,20 @@ fn bench_cubecl_models(target: &CubeBenchTarget) -> Result<(), Box<dyn std::erro
     let prompt: Vec<u32> = (0..64).map(|i| ((i * 7 + 3) % 80 + 3) as u32).collect();
     let decode_tokens = 32usize;
 
-    for (label, ty) in [("Q8_0", GgmlType::Q8_0), ("Q4_0", GgmlType::Q4_0)] {
-        let bytes = build_synthetic_llama_gguf(&SyntheticModelConfig::small(ty))?;
+    for (label, bytes) in [
+        (
+            "Q8_0",
+            build_synthetic_llama_gguf(&SyntheticModelConfig::small(GgmlType::Q8_0))?,
+        ),
+        (
+            "Q4_0",
+            build_synthetic_llama_gguf(&SyntheticModelConfig::small(GgmlType::Q4_0))?,
+        ),
+        (
+            "Q4_K_M",
+            build_synthetic_q4_k_m_gguf(&SyntheticModelConfig::small(GgmlType::F32))?,
+        ),
+    ] {
         let cpu_model = LlamaModel::from_gguf(
             GgufFile::from_bytes(bytes.clone())?,
             ComputeBackend::Auto,
@@ -725,7 +826,253 @@ fn bench_grammar_and_speculative() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn bench_profile_cpu_matmul() {
+    use ferrite_core::kernels::matmul_quantized;
+
+    println!("## P1. CPU Quantized Matmul Profile (Latency & Effective Bandwidth)");
+    let avx2_ok = ComputeBackend::Avx2.check(CpuFeatures::detect()).is_ok();
+    let backend = if avx2_ok {
+        ComputeBackend::Avx2
+    } else {
+        ComputeBackend::Scalar
+    };
+    println!("Backend: `{backend:?}`\n");
+    println!("| Format | Shape (rows x cols) | n_tokens | Latency (ms) | Effective BW (GB/s) |");
+    println!("| --- | --- | ---: | ---: | ---: |");
+
+    let shapes = [
+        (256usize, 256usize),
+        (512, 512),
+        (1024, 1024),
+        (2048, 2048),
+        (2048, 5632),
+    ];
+    let token_counts = [1usize, 8, 32, 64];
+
+    for (rows, cols) in shapes {
+        let w_f32: Vec<f32> = (0..(rows * cols))
+            .map(|i| ((i as f32) * 0.007).sin() * 0.5)
+            .collect();
+        for (label, ty, encoded) in [
+            ("Q8_0", GgmlType::Q8_0, quantize_q8_0(&w_f32)),
+            ("Q4_0", GgmlType::Q4_0, quantize_q4_0(&w_f32)),
+        ] {
+            for &n_tokens in &token_counts {
+                let iters = if rows * cols >= 2048 * 2048 && n_tokens >= 32 {
+                    3usize
+                } else {
+                    8usize
+                };
+                let xs: Vec<f32> = (0..(n_tokens * cols))
+                    .map(|i| ((i as f32) * 0.013).cos())
+                    .collect();
+                let mut out = vec![0.0f32; n_tokens * rows];
+                matmul_quantized(&encoded, ty, rows, cols, &xs, &mut out, backend, 1);
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    matmul_quantized(&encoded, ty, rows, cols, &xs, &mut out, backend, 1);
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                let bytes = (encoded.len() + xs.len() * 4 + out.len() * 4) as f64;
+                let gbps = bytes / (ms / 1000.0).max(1e-9) / 1e9;
+                println!("| {label} | {rows} x {cols} | {n_tokens} | {ms:.3} | {gbps:.2} |");
+            }
+        }
+    }
+    println!();
+}
+
+#[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
+fn bench_profile_cubecl_target(target: &CubeBenchTarget) -> Result<(), Box<dyn std::error::Error>> {
+    use ferrite_core::ferrite_cubecl::{CubeForwardInput, CubeWeight, GpuBuf};
+
+    let client_res = match target.backend {
+        #[cfg(feature = "cubecl-wgpu")]
+        ComputeBackend::CubeclWgpu => ferrite_core::ferrite_cubecl::try_new_wgpu_client(),
+        #[cfg(feature = "cubecl-cuda")]
+        ComputeBackend::CubeclCuda => ferrite_core::ferrite_cubecl::try_new_cuda_client(),
+        _ => return Ok(()),
+    };
+    let (client, device_name) = match client_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            println!("Skipped {}: no usable GPU adapter ({err}).\n", target.label);
+            return Ok(());
+        }
+    };
+
+    println!(
+        "## P2. {} Matmul Launch+Readback vs Amortized Kernel-Only",
+        target.label
+    );
+    println!("Device: `{device_name}`\n");
+    println!(
+        "| Format | Shape (rows x cols) | n_tokens | Launch+Read (ms) | Amortized N+1sync (ms) | Readback Delta (ms) | Amortized BW (GB/s) |"
+    );
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
+
+    let shapes = [
+        (256usize, 256usize),
+        (512, 512),
+        (1024, 1024),
+        (2048, 2048),
+        (2048, 5632),
+    ];
+    let token_counts = [1usize, 8, 32, 64];
+
+    for (rows, cols) in shapes {
+        let w_f32: Vec<f32> = (0..(rows * cols))
+            .map(|i| ((i as f32) * 0.007).sin() * 0.5)
+            .collect();
+        for (label, ty, encoded) in [
+            ("Q8_0", GgmlType::Q8_0, quantize_q8_0(&w_f32)),
+            ("Q4_0", GgmlType::Q4_0, quantize_q4_0(&w_f32)),
+        ] {
+            let w_gpu = CubeWeight::upload(&client, ty, &encoded, rows, cols)?;
+            for &n_tokens in &token_counts {
+                let iters = if rows * cols >= 2048 * 2048 && n_tokens >= 32 {
+                    4usize
+                } else {
+                    12usize
+                };
+                let xs: Vec<f32> = (0..(n_tokens * cols))
+                    .map(|i| ((i as f32) * 0.013).cos())
+                    .collect();
+                let x_gpu = GpuBuf::from_slice(&client, &xs);
+                let out_gpu = GpuBuf::<f32>::empty(&client, n_tokens * rows);
+
+                // Warmup
+                w_gpu.matmul(&client, &x_gpu, &out_gpu, n_tokens)?;
+                let _ = out_gpu.read_all(&client)?;
+
+                // Single launch + readback per iteration
+                let t_single = Instant::now();
+                for _ in 0..iters {
+                    w_gpu.matmul(&client, &x_gpu, &out_gpu, n_tokens)?;
+                    let _ = out_gpu.read_all(&client)?;
+                }
+                let single_ms = t_single.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+                // Amortized: N launches, 1 readback/sync at the end
+                let t_amort = Instant::now();
+                for _ in 0..iters {
+                    w_gpu.matmul(&client, &x_gpu, &out_gpu, n_tokens)?;
+                }
+                let _ = out_gpu.read_all(&client)?;
+                let amort_ms = t_amort.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                let delta_ms = single_ms - amort_ms;
+                let bytes = (encoded.len() + xs.len() * 4 + (n_tokens * rows) * 4) as f64;
+                let gbps = bytes / (amort_ms / 1000.0).max(1e-9) / 1e9;
+                println!(
+                    "| {label} | {rows} x {cols} | {n_tokens} | {single_ms:.3} | {amort_ms:.3} | {delta_ms:.3} | {gbps:.2} |"
+                );
+            }
+        }
+    }
+    println!();
+
+    println!(
+        "## P3. {} `CubeExecutor::forward_profiled` Phase Breakdown (`small` vs `medium`)",
+        target.label
+    );
+    println!(
+        "| Model | n_tokens | KV Setup (ms) | Alloc+Upload (ms) | Layers Dispatch (ms) | Logits+Readback (ms) | Total (ms) |"
+    );
+    println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+
+    for (model_label, cfg) in [
+        ("small", SyntheticModelConfig::small(GgmlType::Q8_0)),
+        ("medium", SyntheticModelConfig::medium(GgmlType::Q8_0)),
+    ] {
+        let bytes = build_synthetic_llama_gguf(&cfg)?;
+        let model = LlamaModel::from_gguf(GgufFile::from_bytes(bytes)?, target.backend, 1)?;
+        let Some(cube) = model.cube_executor() else {
+            continue;
+        };
+        let mc = model.config();
+        let kv_cfg = KvCacheConfig {
+            n_layers: mc.n_layers,
+            n_kv_heads: mc.n_kv_heads,
+            head_dim: mc.head_dim,
+            block_size: 16,
+            num_blocks: 32,
+            dtype: KvDtype::F32,
+            enable_prefix_cache: false,
+        };
+        for &n_tokens in &[1usize, 32usize] {
+            let hidden = vec![0.1f32; n_tokens * mc.hidden_size];
+            let positions: Vec<u32> = (0..n_tokens).map(|i| i as u32).collect();
+            let phys_blocks: Vec<u32> = (0..n_tokens).map(|i| (i / 16) as u32).collect();
+            let slots: Vec<u32> = (0..n_tokens).map(|i| (i % 16) as u32).collect();
+            let max_blocks = n_tokens.div_ceil(16).max(1);
+            let flat_block_tables: Vec<u32> = (0..max_blocks).map(|i| i as u32).collect();
+            let table_offsets = vec![0u32; n_tokens];
+            let logit_indices = vec![(n_tokens - 1) as u32];
+            let input = CubeForwardInput {
+                hidden: &hidden,
+                n_tokens,
+                positions: &positions,
+                phys_blocks: &phys_blocks,
+                slots: &slots,
+                flat_block_tables: &flat_block_tables,
+                table_offsets: &table_offsets,
+                cow_copies: &[],
+                logit_indices: &logit_indices,
+                kv_config: &kv_cfg,
+            };
+            // Warmup (allocates KV pool & compiles pipelines)
+            let _ = cube.forward_profiled(&input)?;
+
+            let iters = if n_tokens == 1 { 6usize } else { 3usize };
+            let mut kv_sum = 0.0;
+            let mut alloc_sum = 0.0;
+            let mut layers_sum = 0.0;
+            let mut out_sum = 0.0;
+            let mut total_sum = 0.0;
+            for _ in 0..iters {
+                let (_, p) = cube.forward_profiled(&input)?;
+                kv_sum += p.kv_setup_ms;
+                alloc_sum += p.alloc_upload_ms;
+                layers_sum += p.layers_dispatch_ms;
+                out_sum += p.logits_readback_ms;
+                total_sum += p.total_ms;
+            }
+            let d = iters as f64;
+            println!(
+                "| {model_label} | {n_tokens} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} |",
+                kv_sum / d,
+                alloc_sum / d,
+                layers_sum / d,
+                out_sum / d,
+                total_sum / d
+            );
+        }
+    }
+    println!();
+    Ok(())
+}
+
+fn run_profile() -> Result<(), Box<dyn std::error::Error>> {
+    println!("# `ferrite-llm` Profile Report\n");
+    println!("Measured via `cargo run --release -p ferrite-bench -- --profile`.\n");
+    println!(
+        "Environment: Windows (`x86_64`), AVX2+FMA available: `{}`.\n",
+        ComputeBackend::avx2_available()
+    );
+    bench_profile_cpu_matmul();
+    #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
+    {
+        for target in &compiled_cubecl_targets() {
+            bench_profile_cubecl_target(target)?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|a| a == "--profile") {
+        return run_profile();
+    }
     println!("# `ferrite-llm` Benchmarks\n");
     println!("Measured via `cargo run --release -p ferrite-bench`.\n");
     println!(

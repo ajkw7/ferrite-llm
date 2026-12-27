@@ -15,6 +15,14 @@ fn read_byte(weights: &[u32], byte_idx: u32) -> u32 {
 }
 
 #[cube]
+fn read_u32_le(weights: &[u32], byte_idx: u32) -> u32 {
+    read_byte(weights, byte_idx)
+        | (read_byte(weights, byte_idx + 1u32) << 8u32)
+        | (read_byte(weights, byte_idx + 2u32) << 16u32)
+        | (read_byte(weights, byte_idx + 3u32) << 24u32)
+}
+
+#[cube]
 fn read_i8_f32(weights: &[u32], byte_idx: u32) -> f32 {
     let b = read_byte(weights, byte_idx);
     let s = ((b << 24u32) as i32) >> 24i32;
@@ -818,6 +826,228 @@ pub fn matmul_f16_tiled_kernel(
         a2 += w * xs[(v2 + c) as usize];
         a3 += w * xs[(v3 + c) as usize];
         c += 64u32;
+    }
+
+    reduce_and_store_4(tid, row, rows, t_base, n_tokens, a0, a1, a2, a3, out);
+}
+
+#[cube(launch)]
+pub fn matmul_q5_0_kernel(
+    weights: &[u32],
+    xs: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    blocks_per_row: u32,
+) {
+    let row = CUBE_POS_Y * ROWS_X + CUBE_POS_X;
+    if row >= rows {
+        terminate!();
+    }
+    let tid = UNIT_POS_X;
+    let vec_base = CUBE_POS_Z * cols;
+    let row_byte_base = row * blocks_per_row * 22u32;
+    let mut acc = 0.0f32;
+
+    let mut b = tid;
+    while b < blocks_per_row {
+        let block_off = row_byte_base + b * 22u32;
+        let scale = read_f16_le(weights, block_off);
+        let qh = read_u32_le(weights, block_off + 2u32);
+        let x_base = vec_base + b * 32u32;
+        let mut bsum = 0.0f32;
+        for i in 0..16u32 {
+            let packed = read_byte(weights, block_off + 6u32 + i);
+            let q0 = (packed & 0x0Fu32) | (((qh >> i) & 1u32) << 4u32);
+            let q1 = (packed >> 4u32) | (((qh >> (i + 16u32)) & 1u32) << 4u32);
+            let lo = f32::cast_from(i32::cast_from(q0) - 16i32);
+            let hi = f32::cast_from(i32::cast_from(q1) - 16i32);
+            bsum += lo * xs[(x_base + i) as usize] + hi * xs[(x_base + i + 16u32) as usize];
+        }
+        acc += bsum * scale;
+        b += 64u32;
+    }
+
+    let total = reduce_sum_64(tid, acc);
+    if tid == 0u32 {
+        out[(CUBE_POS_Z * rows + row) as usize] = total;
+    }
+}
+
+#[cube(launch)]
+pub fn matmul_q5_0_tiled_kernel(
+    weights: &[u32],
+    xs: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    blocks_per_row: u32,
+    n_tokens: u32,
+) {
+    let row = CUBE_POS_Y * ROWS_X + CUBE_POS_X;
+    if row >= rows {
+        terminate!();
+    }
+    let tid = UNIT_POS_X;
+    let t_base = CUBE_POS_Z * TILE_T;
+    let v0 = clamped_token_offset(t_base, 0u32, n_tokens, cols);
+    let v1 = clamped_token_offset(t_base, 1u32, n_tokens, cols);
+    let v2 = clamped_token_offset(t_base, 2u32, n_tokens, cols);
+    let v3 = clamped_token_offset(t_base, 3u32, n_tokens, cols);
+    let row_byte_base = row * blocks_per_row * 22u32;
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+
+    let mut b = tid;
+    while b < blocks_per_row {
+        let block_off = row_byte_base + b * 22u32;
+        let scale = read_f16_le(weights, block_off);
+        let qh = read_u32_le(weights, block_off + 2u32);
+        let x_off = b * 32u32;
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        for i in 0..16u32 {
+            let packed = read_byte(weights, block_off + 6u32 + i);
+            let q0 = (packed & 0x0Fu32) | (((qh >> i) & 1u32) << 4u32);
+            let q1 = (packed >> 4u32) | (((qh >> (i + 16u32)) & 1u32) << 4u32);
+            let lo = f32::cast_from(i32::cast_from(q0) - 16i32);
+            let hi = f32::cast_from(i32::cast_from(q1) - 16i32);
+            let o0 = x_off + i;
+            let o1 = x_off + i + 16u32;
+            s0 += lo * xs[(v0 + o0) as usize] + hi * xs[(v0 + o1) as usize];
+            s1 += lo * xs[(v1 + o0) as usize] + hi * xs[(v1 + o1) as usize];
+            s2 += lo * xs[(v2 + o0) as usize] + hi * xs[(v2 + o1) as usize];
+            s3 += lo * xs[(v3 + o0) as usize] + hi * xs[(v3 + o1) as usize];
+        }
+        a0 += s0 * scale;
+        a1 += s1 * scale;
+        a2 += s2 * scale;
+        a3 += s3 * scale;
+        b += 64u32;
+    }
+
+    reduce_and_store_4(tid, row, rows, t_base, n_tokens, a0, a1, a2, a3, out);
+}
+
+#[cube(launch)]
+pub fn matmul_q5_1_kernel(
+    weights: &[u32],
+    xs: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    blocks_per_row: u32,
+) {
+    let row = CUBE_POS_Y * ROWS_X + CUBE_POS_X;
+    if row >= rows {
+        terminate!();
+    }
+    let tid = UNIT_POS_X;
+    let vec_base = CUBE_POS_Z * cols;
+    let row_byte_base = row * blocks_per_row * 24u32;
+    let mut acc = 0.0f32;
+
+    let mut b = tid;
+    while b < blocks_per_row {
+        let block_off = row_byte_base + b * 24u32;
+        let scale = read_f16_le(weights, block_off);
+        let min_v = read_f16_le(weights, block_off + 2u32);
+        let qh = read_u32_le(weights, block_off + 4u32);
+        let x_base = vec_base + b * 32u32;
+        let mut bsum = 0.0f32;
+        let mut xsum = 0.0f32;
+        for i in 0..16u32 {
+            let packed = read_byte(weights, block_off + 8u32 + i);
+            let q0 = (packed & 0x0Fu32) | (((qh >> i) & 1u32) << 4u32);
+            let q1 = (packed >> 4u32) | (((qh >> (i + 16u32)) & 1u32) << 4u32);
+            let x0 = xs[(x_base + i) as usize];
+            let x1 = xs[(x_base + i + 16u32) as usize];
+            bsum += f32::cast_from(q0) * x0 + f32::cast_from(q1) * x1;
+            xsum += x0 + x1;
+        }
+        acc += bsum * scale + xsum * min_v;
+        b += 64u32;
+    }
+
+    let total = reduce_sum_64(tid, acc);
+    if tid == 0u32 {
+        out[(CUBE_POS_Z * rows + row) as usize] = total;
+    }
+}
+
+#[cube(launch)]
+pub fn matmul_q5_1_tiled_kernel(
+    weights: &[u32],
+    xs: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    blocks_per_row: u32,
+    n_tokens: u32,
+) {
+    let row = CUBE_POS_Y * ROWS_X + CUBE_POS_X;
+    if row >= rows {
+        terminate!();
+    }
+    let tid = UNIT_POS_X;
+    let t_base = CUBE_POS_Z * TILE_T;
+    let v0 = clamped_token_offset(t_base, 0u32, n_tokens, cols);
+    let v1 = clamped_token_offset(t_base, 1u32, n_tokens, cols);
+    let v2 = clamped_token_offset(t_base, 2u32, n_tokens, cols);
+    let v3 = clamped_token_offset(t_base, 3u32, n_tokens, cols);
+    let row_byte_base = row * blocks_per_row * 24u32;
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+
+    let mut b = tid;
+    while b < blocks_per_row {
+        let block_off = row_byte_base + b * 24u32;
+        let scale = read_f16_le(weights, block_off);
+        let min_v = read_f16_le(weights, block_off + 2u32);
+        let qh = read_u32_le(weights, block_off + 4u32);
+        let x_off = b * 32u32;
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut xsum0 = 0.0f32;
+        let mut xsum1 = 0.0f32;
+        let mut xsum2 = 0.0f32;
+        let mut xsum3 = 0.0f32;
+        for i in 0..16u32 {
+            let packed = read_byte(weights, block_off + 8u32 + i);
+            let q0 = f32::cast_from((packed & 0x0Fu32) | (((qh >> i) & 1u32) << 4u32));
+            let q1 = f32::cast_from((packed >> 4u32) | (((qh >> (i + 16u32)) & 1u32) << 4u32));
+            let o0 = x_off + i;
+            let o1 = x_off + i + 16u32;
+            let e00 = xs[(v0 + o0) as usize];
+            let e01 = xs[(v0 + o1) as usize];
+            let e10 = xs[(v1 + o0) as usize];
+            let e11 = xs[(v1 + o1) as usize];
+            let e20 = xs[(v2 + o0) as usize];
+            let e21 = xs[(v2 + o1) as usize];
+            let e30 = xs[(v3 + o0) as usize];
+            let e31 = xs[(v3 + o1) as usize];
+            s0 += q0 * e00 + q1 * e01;
+            s1 += q0 * e10 + q1 * e11;
+            s2 += q0 * e20 + q1 * e21;
+            s3 += q0 * e30 + q1 * e31;
+            xsum0 += e00 + e01;
+            xsum1 += e10 + e11;
+            xsum2 += e20 + e21;
+            xsum3 += e30 + e31;
+        }
+        a0 += s0 * scale + xsum0 * min_v;
+        a1 += s1 * scale + xsum1 * min_v;
+        a2 += s2 * scale + xsum2 * min_v;
+        a3 += s3 * scale + xsum3 * min_v;
+        b += 64u32;
     }
 
     reduce_and_store_4(tid, row, rows, t_base, n_tokens, a0, a1, a2, a3, out);

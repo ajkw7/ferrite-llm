@@ -1,0 +1,29 @@
+[package]
+name = "ferrite-gguf-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+ferrite-gguf = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "load_model"
+path = "fuzz_targets/load_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chat_template"
+path = "fuzz_targets/chat_template.rs"
+test = false
+doc = false
+bench = false
+
+# Keeps the fuzzing dependencies and flags out of the main workspace.
+[workspace]

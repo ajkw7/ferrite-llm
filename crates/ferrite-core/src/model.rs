@@ -7,8 +7,6 @@ use crate::kernels::{
     ComputeBackend, CpuFeatures, apply_rope_frequencies, matmul_quantized, rmsnorm,
     rope_frequencies, silu_mul,
 };
-#[cfg(feature = "wgpu-backend")]
-use crate::wgpu_backend::GpuWeights;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -23,14 +21,6 @@ pub enum CoreError {
 
     #[error("the avx2 backend cannot run on a CPU without {0}")]
     MissingCpuFeatures(&'static str),
-
-    #[cfg(feature = "wgpu-backend")]
-    #[error("no usable GPU found")]
-    NoGpu,
-
-    #[cfg(feature = "wgpu-backend")]
-    #[error("the GPU did not return a result")]
-    GpuFailed,
 
     #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
     #[error("CubeCL backend error: {0}")]
@@ -80,13 +70,17 @@ pub struct LlamaModel {
     output: TensorRef,
     /// Rotation per position of each value pair, with the model's RoPE scaling applied.
     rope_freqs: Vec<f32>,
-    #[cfg(feature = "wgpu-backend")]
-    gpu: Option<GpuWeights>,
     #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
     cube: Option<ferrite_cubecl::CubeExecutor>,
 }
 
 impl LlamaModel {
+    /// Returns the underlying device-resident executor when initialized with a CubeCL backend.
+    #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
+    pub fn cube_executor(&self) -> Option<&ferrite_cubecl::CubeExecutor> {
+        self.cube.as_ref()
+    }
+
     /// Fails if `backend` was asked for by name but this machine cannot run it.
     pub fn from_gguf(
         gguf: GgufFile,
@@ -157,32 +151,6 @@ impl LlamaModel {
             });
         }
 
-        #[cfg(feature = "wgpu-backend")]
-        let gpu = if backend == ComputeBackend::Wgpu {
-            let mut gpu = GpuWeights::new().ok_or(CoreError::NoGpu)?;
-            let mut add = |name: &str, t: &TensorRef, rows, cols| -> Result<(), CoreError> {
-                gpu.add(name, t.ggml_type, gguf.tensor_data(name)?, rows, cols);
-                Ok(())
-            };
-            for (i, lw) in layers.iter().enumerate() {
-                for (name, t, rows, cols) in [
-                    ("attn_q", &lw.wq, q_dim, h),
-                    ("attn_k", &lw.wk, kv_dim, h),
-                    ("attn_v", &lw.wv, kv_dim, h),
-                    ("attn_output", &lw.wo, h, q_dim),
-                    ("ffn_gate", &lw.w_gate, inter, h),
-                    ("ffn_up", &lw.w_up, inter, h),
-                    ("ffn_down", &lw.w_down, h, inter),
-                ] {
-                    add(&format!("blk.{i}.{name}.weight"), t, rows, cols)?;
-                }
-            }
-            add(output_name(&gguf), &output, vocab, h)?;
-            Some(gpu)
-        } else {
-            None
-        };
-
         #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
         let cube = init_cube_executor(
             backend,
@@ -204,30 +172,18 @@ impl LlamaModel {
             output_norm,
             output,
             rope_freqs,
-            #[cfg(feature = "wgpu-backend")]
-            gpu,
             #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
             cube,
         })
     }
 
     /// The GPU in use, with the number of weight matrices on it and of all.
-    #[cfg(any(
-        feature = "wgpu-backend",
-        feature = "cubecl-wgpu",
-        feature = "cubecl-cuda"
-    ))]
+    #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
     pub fn gpu(&self) -> Option<(&str, usize, usize)> {
         let total = self.layers.len() * 7 + 1;
-        #[cfg(feature = "wgpu-backend")]
-        if let Some(gpu) = self.gpu.as_ref() {
-            return Some((gpu.adapter(), gpu.len(), total));
-        }
-        #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
-        if let Some(cube) = self.cube.as_ref() {
-            return Some((cube.adapter(), cube.weight_count(), total));
-        }
-        None
+        self.cube
+            .as_ref()
+            .map(|cube| (cube.adapter(), cube.weight_count(), total))
     }
 
     /// Multiply each `(name, weights, rows)` with the vectors in `xs`, which have `cols` elements.
@@ -238,13 +194,6 @@ impl LlamaModel {
         xs: &[f32],
         outs: &mut [&mut [f32]],
     ) -> Result<(), CoreError> {
-        #[cfg(feature = "wgpu-backend")]
-        if let Some(gpu) = self.gpu.as_ref().filter(|_| !xs.is_empty()) {
-            let names: Vec<&str> = weights.iter().map(|w| w.0).collect();
-            if gpu.matmul(&names, xs, outs)? {
-                return Ok(());
-            }
-        }
         for ((name, t, rows), out) in weights.iter().zip(outs) {
             let bytes = self.gguf.tensor_data(name)?;
             matmul_quantized(

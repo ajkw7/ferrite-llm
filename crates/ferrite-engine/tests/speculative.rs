@@ -3,7 +3,7 @@
 use ferrite_core::{ComputeBackend, LlamaModel};
 use ferrite_engine::{
     DraftModel, MetricsRegistry, Rng, SamplingParams, Scheduler, SchedulerConfig, Sequence,
-    StreamEvent,
+    StreamEvent, speculative_generate,
 };
 use ferrite_gguf::{
     GgmlType, GgufFile, SyntheticModelConfig, Tokenizer, build_synthetic_llama_gguf,
@@ -377,5 +377,82 @@ fn a_draft_with_other_tokens_is_refused() -> Result<(), Box<dyn Error>> {
     assert!(DraftModel::check_vocabulary(&padded, &target).is_ok());
     let longer = tokens(|v| v.extend((0..200).map(|i| format!("<pad{i}>"))))?;
     assert!(DraftModel::check_vocabulary(&longer, &target).is_err());
+    Ok(())
+}
+
+/// The target model must never be asked to compute a token that only the draft model has.
+#[test]
+fn a_draft_with_more_tokens_does_not_fail_requests() -> Result<(), Box<dyn Error>> {
+    use ferrite_gguf::{GgufWriter, MetadataValue};
+    const EXTRA: usize = 100;
+    let source = gguf(TARGET)?;
+    let mut w = GgufWriter::default();
+    for (k, v) in source.metadata() {
+        let v = match v {
+            MetadataValue::Array(tokens) if k == "tokenizer.ggml.tokens" => {
+                let more = (0..EXTRA).map(|i| MetadataValue::String(format!("<pad{i}>")));
+                MetadataValue::Array(tokens.iter().cloned().chain(more).collect())
+            }
+            v => v.clone(),
+        };
+        w.add_metadata(k, v);
+    }
+    for t in source.tensors() {
+        let (mut dims, mut data) = (t.dims.clone(), source.tensor_data(&t.name)?.to_vec());
+        if matches!(t.name.as_str(), "token_embd.weight" | "output.weight") {
+            // The weights of the first tokens again, which makes the new ones as likely.
+            let row = data.len() / usize::try_from(dims[1])?;
+            data.extend_from_within(..row * EXTRA);
+            dims[1] += EXTRA as u64;
+        }
+        w.add_tensor(&t.name, dims, t.ggml_type, data);
+    }
+    let bytes = w.to_bytes()?;
+    let draft = || -> Result<LlamaModel, Box<dyn Error>> {
+        let file = GgufFile::from_bytes(bytes.clone())?;
+        Ok(LlamaModel::from_gguf(file, ComputeBackend::Auto, 1)?)
+    };
+    let target = model(TARGET)?;
+    let tok = Tokenizer::from_gguf(&source)?;
+    let padded = Tokenizer::from_gguf(&GgufFile::from_bytes(bytes.clone())?)?;
+    assert!(DraftModel::check_vocabulary(&padded, &tok).is_ok());
+
+    for (seed, temperature) in [(1, 0.0), (1, 1.0), (2, 1.0), (3, 1.0)] {
+        let params = SamplingParams {
+            temperature,
+            seed,
+            ..greedy(16)
+        };
+        let m = draft()?;
+        let kv = pool(&m, 32, false);
+        let mut sched = Scheduler::new(SchedulerConfig::default(), pool(&target, 32, false))
+            .with_draft(Some(DraftModel::new(m, kv, 4)));
+        let metrics = MetricsRegistry::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let seq = Sequence::new("r".to_string(), vec![5, 6, 7], params.clone(), tx);
+        sched.add_request(seq, &metrics);
+        while sched.has_pending() {
+            sched.step(&target, &tok, &metrics)?;
+        }
+        while let Ok(event) = rx.try_recv() {
+            if let StreamEvent::Error(e) = event {
+                return Err(e.into());
+            }
+        }
+
+        let m = draft()?;
+        let (mut draft_kv, mut target_kv) = (pool(&m, 32, false), pool(&target, 32, false));
+        speculative_generate(
+            &m,
+            &mut draft_kv,
+            &target,
+            &mut target_kv,
+            &[5, 6, 7],
+            16,
+            4,
+            &params,
+            None,
+        )?;
+    }
     Ok(())
 }

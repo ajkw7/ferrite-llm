@@ -82,33 +82,57 @@ Measured directly on Windows (`x86_64`, AVX2+FMA `true`, `--release`):
 
 ### CubeCL GPU (`wgpu` & `cuda`) & `llama.cpp` Comparison Harness
 
-Measured via `cargo run --release -p ferrite-bench --features cubecl-wgpu` on Windows (`x86_64`, AVX2+FMA `true`, device `cubecl-wgpu (wgpu<wgsl>)`; GPU matmul timing includes kernel launch + host readback):
+Measured via `cargo run --release -p ferrite-bench --features cubecl-wgpu` on Windows (`x86_64`, AVX2+FMA `true`, device `cubecl-wgpu (Intel(R) Arc(TM) 140V GPU (16GB), IntegratedGpu, Vulkan)`; GPU matmul timing includes kernel launch + host readback):
 
 #### Quantized Matmul on CubeCL `wgpu` (Decode `n=1` & Prefill `n=32`)
 
 | Format | Shape (rows x cols) | n_tokens | Scalar (ms) | AVX2 (ms) | GPU (ms) | GPU vs AVX2 | GPU BW (GB/s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Q8_0 | 1024 x 1024 | 1 | 0.660 | 0.116 | 0.423 | 0.27x | 2.65 |
-| Q8_0 | 1024 x 1024 | 32 | 22.346 | 3.108 | 4.118 | 0.75x | 0.33 |
-| Q4_0 | 1024 x 1024 | 1 | 0.731 | 0.193 | 0.567 | 0.34x | 1.05 |
-| Q4_0 | 1024 x 1024 | 32 | 13.671 | 4.092 | 4.445 | 0.92x | 0.19 |
-| Q8_0 | 2048 x 2048 | 1 | 2.902 | 0.646 | 1.210 | 0.53x | 3.70 |
-| Q8_0 | 2048 x 2048 | 32 | 91.205 | 15.531 | 6.104 | 2.54x | 0.82 |
-| Q4_0 | 2048 x 2048 | 1 | 1.819 | 0.661 | 0.500 | 1.32x | 4.76 |
-| Q4_0 | 2048 x 2048 | 32 | 54.652 | 15.909 | 3.205 | 4.96x | 0.90 |
-| Q8_0 | 2048 x 5632 | 1 | 7.080 | 1.228 | 0.922 | 1.33x | 13.32 |
-| Q8_0 | 2048 x 5632 | 32 | 244.681 | 43.522 | 13.559 | 3.21x | 0.98 |
-| Q4_0 | 2048 x 5632 | 1 | 4.391 | 1.219 | 0.645 | 1.89x | 10.11 |
-| Q4_0 | 2048 x 5632 | 32 | 141.412 | 44.335 | 10.948 | 4.05x | 0.68 |
+| Q8_0 | 1024 x 1024 | 1 | 0.644 | 0.142 | 0.385 | 0.37x | 2.92 |
+| Q8_0 | 1024 x 1024 | 32 | 22.118 | 2.755 | 3.822 | 0.72x | 0.36 |
+| Q4_0 | 1024 x 1024 | 1 | 0.346 | 0.088 | 0.504 | 0.17x | 1.19 |
+| Q4_0 | 1024 x 1024 | 32 | 12.169 | 2.927 | 3.647 | 0.80x | 0.23 |
+| Q8_0 | 2048 x 2048 | 1 | 2.436 | 0.332 | 0.833 | 0.40x | 5.37 |
+| Q8_0 | 2048 x 2048 | 32 | 80.056 | 11.609 | 8.372 | 1.39x | 0.59 |
+| Q4_0 | 2048 x 2048 | 1 | 1.571 | 0.472 | 0.262 | 1.80x | 9.08 |
+| Q4_0 | 2048 x 2048 | 32 | 44.961 | 11.748 | 5.091 | 2.31x | 0.57 |
+| Q8_0 | 2048 x 5632 | 1 | 6.880 | 1.022 | 1.140 | 0.90x | 10.78 |
+| Q8_0 | 2048 x 5632 | 32 | 236.331 | 38.207 | 8.353 | 4.57x | 1.58 |
+| Q4_0 | 2048 x 5632 | 1 | 3.888 | 1.022 | 0.677 | 1.51x | 9.63 |
+| Q4_0 | 2048 x 5632 | 32 | 129.984 | 35.165 | 13.790 | 2.55x | 0.54 |
+| Q5_0 | 2048 x 5632 | 1 | 13.848 | 13.774 | 1.277 | 10.79x | 6.23 |
+| Q5_0 | 2048 x 5632 | 32 | 433.165 | 451.055 | 10.176 | 44.33x | 0.88 |
+| Q5_1 | 2048 x 5632 | 1 | 13.984 | 13.539 | 0.615 | 22.01x | 14.11 |
+| Q5_1 | 2048 x 5632 | 32 | 443.006 | 474.505 | 10.329 | 45.94x | 0.93 |
+| Q4_K | 2048 x 5632 | 1 | 8.889 | 1.019 | 1.031 | 0.99x | 6.32 |
+| Q4_K | 2048 x 5632 | 32 | 291.038 | 30.931 | 25.324 | 1.22x | 0.30 |
+| Q5_K | 2048 x 5632 | 1 | 8.198 | 8.328 | 1.869 | 4.46x | 4.26 |
+| Q5_K | 2048 x 5632 | 32 | 262.825 | 270.839 | 8.597 | 31.50x | 1.04 |
+| Q6_K | 2048 x 5632 | 1 | 23.905 | 1.058 | 0.823 | 1.29x | 11.54 |
+| Q6_K | 2048 x 5632 | 32 | 781.188 | 35.399 | 10.630 | 3.33x | 0.98 |
 
 #### Whole-Model Prefill & Decode on CubeCL `wgpu` (Synthetic `small`, `prompt=64`, `decode=32`)
 
 | Format | Backend | Prefill (tok/s) | Decode (tok/s) | TTFT (ms) |
 | --- | --- | ---: | ---: | ---: |
-| Q8_0 | CPU Auto | 3054.0 | 152.4 | 20.96 |
-| Q8_0 | CubeCL wgpu | 6608.8 | 236.8 | 9.68 |
-| Q4_0 | CPU Auto | 3869.8 | 168.0 | 16.54 |
-| Q4_0 | CubeCL wgpu | 8406.0 | 318.4 | 7.61 |
+| Q8_0 | CPU Auto | 4662.9 | 196.2 | 13.73 |
+| Q8_0 | CubeCL wgpu | 2527.5 | 300.8 | 25.32 |
+| Q4_0 | CPU Auto | 4189.2 | 170.3 | 15.28 |
+| Q4_0 | CubeCL wgpu | 6852.8 | 320.7 | 9.34 |
+| Q4_K_M | CPU Auto | 1819.5 | 196.5 | 35.17 |
+| Q4_K_M | CubeCL wgpu | 7989.7 | 340.6 | 8.01 |
+
+#### Pre-Removal Comparison: Removed `wgpu-backend` vs CubeCL `wgpu` (`Q4_K_M` Synthetic `medium`)
+
+Measured on `Intel(R) Arc(TM) 140V GPU (16GB)` (Vulkan, release; 6 layers, `hidden=512`, `intermediate=1024`, mixing `Q4K`/`Q6K`/`Q5_0`; `prompt=32`, `decode=16`) before removing `wgpu-backend` in `MU 2653`:
+
+| Metric | Removed `wgpu-backend` (`37/43` on GPU) | CubeCL `wgpu` (`43/43` on GPU) | Speedup |
+| --- | ---: | ---: | ---: |
+| Load time | `2966.45 ms` | `599.88 ms` | 4.94x |
+| Prefill (32 tokens) | `110.80 ms` (`288.8 tok/s`) | `37.33 ms` (`857.2 tok/s`) | 2.97x |
+| Decode (16 tokens) | `7543.15 ms` (`2.1 tok/s`) | `117.43 ms` (`136.3 tok/s`) | 64.24x |
+
+Logit agreement across all 206 output logits: `max_abs_diff = 1.535e-5` (`max_mag = 5.1899`).
 
 - **CubeCL `wgpu` / `cuda` benchmarks**: `ferrite-bench` supports both `--features cubecl-wgpu` and `--features cubecl-cuda` (automatically skipping with a clear message if no usable GPU/CUDA adapter is available):
   ```sh

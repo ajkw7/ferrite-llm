@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::time::Instant;
 
 use cubecl::prelude::*;
 use ferrite_gguf::{GgmlType, RopeLayout};
@@ -11,10 +12,11 @@ use crate::kernels::elementwise::{
     silu_mul_kernel,
 };
 use crate::kernels::quant_matmul::{
-    TILE_T, matmul_f16_kernel, matmul_f16_tiled_kernel, matmul_f32_kernel,
-    matmul_f32_tiled_kernel, matmul_q4_0_kernel, matmul_q4_0_tiled_kernel, matmul_q4_k_kernel,
-    matmul_q4_k_tiled_kernel, matmul_q5_k_kernel, matmul_q5_k_tiled_kernel, matmul_q6_k_kernel,
-    matmul_q6_k_tiled_kernel, matmul_q8_0_kernel, matmul_q8_0_tiled_kernel,
+    TILE_T, matmul_f16_kernel, matmul_f16_tiled_kernel, matmul_f32_kernel, matmul_f32_tiled_kernel,
+    matmul_q4_0_kernel, matmul_q4_0_tiled_kernel, matmul_q4_k_kernel, matmul_q4_k_tiled_kernel,
+    matmul_q5_0_kernel, matmul_q5_0_tiled_kernel, matmul_q5_1_kernel, matmul_q5_1_tiled_kernel,
+    matmul_q5_k_kernel, matmul_q5_k_tiled_kernel, matmul_q6_k_kernel, matmul_q6_k_tiled_kernel,
+    matmul_q8_0_kernel, matmul_q8_0_tiled_kernel,
 };
 use crate::kernels::{ROWS_X, WORKGROUP_SIZE};
 use crate::kv_pool::CubeKvPool;
@@ -28,9 +30,7 @@ pub struct CubeWeight {
 }
 
 impl CubeWeight {
-    /// Upload a weight tensor. Quant types without a dedicated CubeCL kernel (`Q5_0`, `Q5_1`)
-    /// are dequantized to `F32` on upload so every GGUF model supported by `ferrite-core` runs
-    /// completely on GPU.
+    /// Upload a weight tensor directly to GPU memory in its native GGUF format.
     pub fn upload(
         client: &Client,
         ggml_type: GgmlType,
@@ -38,34 +38,10 @@ impl CubeWeight {
         rows: usize,
         cols: usize,
     ) -> Result<Self, CubeError> {
-        let (stored_type, buf) = match ggml_type {
-            GgmlType::Q8_0
-            | GgmlType::Q4_0
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::F32
-            | GgmlType::F16 => (
-                ggml_type,
-                GpuBuf::<u32>::from_bytes_padded_u32(client, bytes),
-            ),
-            GgmlType::Q5_0 | GgmlType::Q5_1 => {
-                let row_bytes = cols / ggml_type.block_size() * ggml_type.type_size();
-                let mut f32_vals = vec![0.0f32; rows * cols];
-                for r in 0..rows {
-                    let src = &bytes[r * row_bytes..(r + 1) * row_bytes];
-                    let dst = &mut f32_vals[r * cols..(r + 1) * cols];
-                    dequantize_q5_fallback(ggml_type, src, dst);
-                }
-                (
-                    GgmlType::F32,
-                    GpuBuf::<u32>::from_bytes_padded_u32(client, bytemuck::cast_slice(&f32_vals)),
-                )
-            }
-        };
+        let buf = GpuBuf::<u32>::from_bytes_padded_u32(client, bytes);
         Ok(Self {
             buf,
-            ggml_type: stored_type,
+            ggml_type,
             rows,
             cols,
         })
@@ -90,7 +66,9 @@ impl CubeWeight {
 
         if n_tokens == 1 {
             let cube_count = CubeCount::Static(gx, gy, 1);
-            return self.launch_single(client, cube_count, cube_dim, xs, out, rows_u32, cols_u32, groups);
+            return self.launch_single(
+                client, cube_count, cube_dim, xs, out, rows_u32, cols_u32, groups,
+            );
         }
 
         let n_tokens_u32 = n_tokens as u32;
@@ -134,6 +112,28 @@ impl CubeWeight {
                 groups,
             ),
             GgmlType::Q4_0 => matmul_q4_0_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows,
+                cols,
+                groups,
+            ),
+            GgmlType::Q5_0 => matmul_q5_0_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows,
+                cols,
+                groups,
+            ),
+            GgmlType::Q5_1 => matmul_q5_1_kernel::launch(
                 client,
                 cube_count,
                 cube_dim,
@@ -197,9 +197,6 @@ impl CubeWeight {
                 rows,
                 cols,
             ),
-            other => {
-                return Err(CubeError::UnsupportedWeightType(other.to_string()));
-            }
         };
         Ok(())
     }
@@ -231,6 +228,30 @@ impl CubeWeight {
                 n_tokens,
             ),
             GgmlType::Q4_0 => matmul_q4_0_tiled_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows,
+                cols,
+                groups,
+                n_tokens,
+            ),
+            GgmlType::Q5_0 => matmul_q5_0_tiled_kernel::launch(
+                client,
+                cube_count,
+                cube_dim,
+                self.buf.arg(),
+                xs.arg(),
+                out.arg(),
+                rows,
+                cols,
+                groups,
+                n_tokens,
+            ),
+            GgmlType::Q5_1 => matmul_q5_1_tiled_kernel::launch(
                 client,
                 cube_count,
                 cube_dim,
@@ -300,9 +321,6 @@ impl CubeWeight {
                 cols,
                 n_tokens,
             ),
-            other => {
-                return Err(CubeError::UnsupportedWeightType(other.to_string()));
-            }
         };
         Ok(())
     }
@@ -364,6 +382,21 @@ pub struct CubeExecutor {
     kv_pool: Mutex<Option<CubeKvPool>>,
 }
 
+/// Phase breakdown for a single [`CubeExecutor::forward_profiled`] call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CubeForwardProfile {
+    /// Time spent initializing the KV pool (when needed) and syncing CoW block copies.
+    pub kv_setup_ms: f64,
+    /// Time spent uploading host slices and allocating per-call intermediate GPU buffers.
+    pub alloc_upload_ms: f64,
+    /// Time spent dispatching all transformer layer kernels (async submit unless synced).
+    pub layers_dispatch_ms: f64,
+    /// Time spent launching gather/norm/output matmul and reading logits back to host.
+    pub logits_readback_ms: f64,
+    /// Total wall-clock time across all phases.
+    pub total_ms: f64,
+}
+
 impl CubeExecutor {
     pub fn new(
         client: Client,
@@ -402,12 +435,23 @@ impl CubeExecutor {
     /// Execute the entire transformer forward pass on GPU with zero host-device reads
     /// between layers. Returns logits flattened as `[logit_indices.len() * vocab_size]`.
     pub fn forward(&self, input: &CubeForwardInput<'_>) -> Result<Vec<f32>, CubeError> {
+        self.forward_profiled(input).map(|(logits, _)| logits)
+    }
+
+    /// [`Self::forward`] with its coarse wall-clock phase timings, which cost only a few clock reads.
+    pub fn forward_profiled(
+        &self,
+        input: &CubeForwardInput<'_>,
+    ) -> Result<(Vec<f32>, CubeForwardProfile), CubeError> {
+        let mut prof = CubeForwardProfile::default();
         let n = input.n_tokens;
         if n == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), prof));
         }
         let p = &self.params;
+        let t_total = Instant::now();
 
+        let t_kv = Instant::now();
         let mut kv_guard = self
             .kv_pool
             .lock()
@@ -421,8 +465,8 @@ impl CubeExecutor {
         let kv_pool = kv_guard
             .as_ref()
             .ok_or_else(|| CubeError::KvMismatch("KV pool missing".to_string()))?;
-
         kv_pool.sync_cow_copies(&self.client, input.cow_copies)?;
+        prof.kv_setup_ms = t_kv.elapsed().as_secs_f64() * 1000.0;
 
         let h = p.hidden_size;
         let q_dim = p.n_heads * p.head_dim;
@@ -430,6 +474,7 @@ impl CubeExecutor {
         let inter = p.intermediate_size;
         let half_split = p.rope_layout == RopeLayout::HalfSplit;
 
+        let t_alloc = Instant::now();
         let hidden = GpuBuf::from_slice(&self.client, input.hidden);
         let positions = GpuBuf::from_slice(&self.client, input.positions);
         let phys_blocks = GpuBuf::from_slice(&self.client, input.phys_blocks);
@@ -446,7 +491,9 @@ impl CubeExecutor {
         let gate = GpuBuf::empty(&self.client, n * inter);
         let up = GpuBuf::empty(&self.client, n * inter);
         let down = GpuBuf::empty(&self.client, n * h);
+        prof.alloc_upload_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
 
+        let t_layers = Instant::now();
         for (layer_idx, lw) in self.layers.iter().enumerate() {
             launch_rmsnorm(
                 &self.client,
@@ -524,11 +571,15 @@ impl CubeExecutor {
             lw.w_down.matmul(&self.client, &gate, &down, n)?;
             launch_add_inplace(&self.client, &hidden, &down, n * h)?;
         }
+        prof.layers_dispatch_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
 
         let n_logits = input.logit_indices.len();
         if n_logits == 0 {
-            return Ok(Vec::new());
+            prof.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+            return Ok((Vec::new(), prof));
         }
+
+        let t_out = Instant::now();
         let indices = GpuBuf::from_slice(&self.client, input.logit_indices);
         let last_hidden = GpuBuf::empty(&self.client, n_logits * h);
         gather_rows_kernel::launch(
@@ -556,7 +607,10 @@ impl CubeExecutor {
         let logits = GpuBuf::empty(&self.client, n_logits * p.vocab_size);
         self.output
             .matmul(&self.client, &last_norm, &logits, n_logits)?;
-        logits.read_all(&self.client)
+        let host_logits = logits.read_all(&self.client)?;
+        prof.logits_readback_ms = t_out.elapsed().as_secs_f64() * 1000.0;
+        prof.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        Ok((host_logits, prof))
     }
 }
 
@@ -662,37 +716,4 @@ pub(crate) fn launch_rope(
         half_split,
     );
     Ok(())
-}
-
-fn dequantize_q5_fallback(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
-    match ty {
-        GgmlType::Q5_0 => {
-            for (b, block) in src.as_chunks::<22>().0.iter().enumerate() {
-                let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-                let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
-                let out = &mut dst[b * 32..(b + 1) * 32];
-                for i in 0..16 {
-                    let q0 = ((block[6 + i] & 0x0F) as u32) | (((qh >> i) & 1) << 4);
-                    let q1 = ((block[6 + i] >> 4) as u32) | (((qh >> (i + 16)) & 1) << 4);
-                    out[i] = (q0 as i32 - 16) as f32 * d;
-                    out[i + 16] = (q1 as i32 - 16) as f32 * d;
-                }
-            }
-        }
-        GgmlType::Q5_1 => {
-            for (b, block) in src.as_chunks::<24>().0.iter().enumerate() {
-                let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-                let m = half::f16::from_le_bytes([block[2], block[3]]).to_f32();
-                let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-                let out = &mut dst[b * 32..(b + 1) * 32];
-                for i in 0..16 {
-                    let q0 = ((block[8 + i] & 0x0F) as u32) | (((qh >> i) & 1) << 4);
-                    let q1 = ((block[8 + i] >> 4) as u32) | (((qh >> (i + 16)) & 1) << 4);
-                    out[i] = q0 as f32 * d + m;
-                    out[i + 16] = q1 as f32 * d + m;
-                }
-            }
-        }
-        _ => {}
-    }
 }

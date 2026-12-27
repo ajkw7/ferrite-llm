@@ -37,7 +37,6 @@ tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-wgpu = "27"
 axum = "0.8"
 
 ferrite-gguf = { path = "crates/ferrite-gguf" }

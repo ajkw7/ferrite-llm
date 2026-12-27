@@ -1,8 +1,6 @@
 pub mod kernels;
 pub mod model;
 pub mod quant;
-#[cfg(feature = "wgpu-backend")]
-pub mod wgpu_backend;
 
 pub use kernels::{
     ComputeBackend, CpuFeatures, apply_rope, apply_rope_frequencies, matvec_quantized, rmsnorm,
@@ -12,8 +10,6 @@ pub use model::{BatchToken, CoreError, LlamaModel};
 pub use quant::{dequantize_q4_0, dequantize_q8_0, dequantize_row, quantize_q4_0, quantize_q8_0};
 #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-cuda"))]
 pub use ferrite_cubecl;
-#[cfg(feature = "wgpu-backend")]
-pub use wgpu_backend::WgpuExecutor;
 
 #[cfg(test)]
 mod tests {
@@ -396,62 +392,6 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[cfg(feature = "wgpu-backend")]
-    #[test]
-    fn wgpu_backend_parity_if_available() {
-        let Some(exec) = WgpuExecutor::try_new() else {
-            return;
-        };
-        let rows = 8;
-        let cols = 128;
-        let w_f32: Vec<f32> = (0..(rows * cols))
-            .map(|i| ((i as f32) * 0.017).sin() * 0.5)
-            .collect();
-        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.031).cos()).collect();
-
-        let q8 = quantize_q8_0(&w_f32);
-        let mut ref_q8 = vec![0.0f32; rows];
-        matvec_quantized(
-            &q8,
-            GgmlType::Q8_0,
-            rows,
-            cols,
-            &x,
-            &mut ref_q8,
-            ComputeBackend::Scalar,
-            1,
-        );
-        if let Some(gpu_q8) = exec.matvec_q8_0(&q8, rows, cols, &x) {
-            let max_diff = ref_q8
-                .iter()
-                .zip(gpu_q8.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(max_diff < 1e-2, "wgpu q8 max_diff={max_diff}");
-        }
-
-        let q4 = quantize_q4_0(&w_f32);
-        let mut ref_q4 = vec![0.0f32; rows];
-        matvec_quantized(
-            &q4,
-            GgmlType::Q4_0,
-            rows,
-            cols,
-            &x,
-            &mut ref_q4,
-            ComputeBackend::Scalar,
-            1,
-        );
-        if let Some(gpu_q4) = exec.matvec_q4_0(&q4, rows, cols, &x) {
-            let max_diff = ref_q4
-                .iter()
-                .zip(gpu_q4.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(max_diff < 1e-2, "wgpu q4 max_diff={max_diff}");
-        }
     }
 
     #[cfg(feature = "cubecl-wgpu")]

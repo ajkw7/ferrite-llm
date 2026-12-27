@@ -43,8 +43,6 @@ pub enum ComputeBackend {
     Auto,
     Scalar,
     Avx2,
-    #[cfg(feature = "wgpu-backend")]
-    Wgpu,
     #[cfg(feature = "cubecl-wgpu")]
     CubeclWgpu,
     #[cfg(feature = "cubecl-cuda")]
@@ -85,8 +83,6 @@ impl ComputeBackend {
             Self::Avx2 if Self::avx2_available() => Self::Avx2,
             Self::Auto if Self::avx2_available() => Self::Avx2,
             // For the matrices that are not on the GPU.
-            #[cfg(feature = "wgpu-backend")]
-            Self::Wgpu => Self::Auto.effective_cpu_backend(),
             #[cfg(feature = "cubecl-wgpu")]
             Self::CubeclWgpu => Self::Auto.effective_cpu_backend(),
             #[cfg(feature = "cubecl-cuda")]

@@ -28,7 +28,7 @@ struct CliArgs {
 
 fn usage() -> &'static str {
     "Usage: dump_logits --model <path.gguf> (--prompt <text> | --tokens <1,2,3>) \
-     [--backend auto|scalar|avx2|wgpu|cubecl-wgpu|cubecl-cuda] \
+     [--backend auto|scalar|avx2|cubecl-wgpu|cubecl-cuda] \
      [--decode-steps N] [--top-k K] [--threads T] [--no-bos] [--out <path.json>]"
 }
 
@@ -37,10 +37,6 @@ fn parse_backend(name: &str) -> Result<ComputeBackend, Box<dyn Error>> {
         "auto" => Ok(ComputeBackend::Auto),
         "scalar" => Ok(ComputeBackend::Scalar),
         "avx2" => Ok(ComputeBackend::Avx2),
-        #[cfg(feature = "wgpu-backend")]
-        "wgpu" => Ok(ComputeBackend::Wgpu),
-        #[cfg(not(feature = "wgpu-backend"))]
-        "wgpu" => Err("backend 'wgpu' requires --features wgpu-backend".into()),
         #[cfg(feature = "cubecl-wgpu")]
         "cubecl-wgpu" => Ok(ComputeBackend::CubeclWgpu),
         #[cfg(not(feature = "cubecl-wgpu"))]

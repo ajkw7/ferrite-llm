@@ -71,6 +71,8 @@ pub fn speculative_generate(
         let mut cur_draft_logits = last_draft_logits.clone();
 
         for i in 0..k {
+            // The target model cannot compute tokens that only the draft model has.
+            cur_draft_logits.truncate(target_model.config().vocab_size);
             let q = logits_to_probs(&mut cur_draft_logits, params, &generated);
             let x = sample_from_probs(&q, &mut rng);
             draft_tokens.push(x);

@@ -98,9 +98,7 @@ def run_ferrite_dump(
         "--example",
         "dump_logits",
     ]
-    if backend == "wgpu":
-        cmd += ["--features", "wgpu-backend"]
-    elif backend == "cubecl-wgpu":
+    if backend == "cubecl-wgpu":
         cmd += ["--features", "cubecl-wgpu"]
     elif backend == "cubecl-cuda":
         cmd += ["--features", "cubecl-cuda"]
@@ -248,7 +246,7 @@ def main() -> int:
     parser.add_argument("--qwen25-ref-logits", type=Path, help="Optional reference JSON for Qwen2.5.")
     parser.add_argument("--prompt", default="The capital of France is", help="Prompt text.")
     parser.add_argument("--tokens", default=None, help="Explicit comma-separated token IDs.")
-    parser.add_argument("--backend", default="scalar", help="Backend: auto|scalar|avx2|wgpu|cubecl-wgpu|cubecl-cuda")
+    parser.add_argument("--backend", default="scalar", help="Backend: auto|scalar|avx2|cubecl-wgpu|cubecl-cuda")
     parser.add_argument("--top-k", type=int, default=10, help="Top-k logits to record.")
     parser.add_argument("--threads", type=int, default=1, help="CPU threads for matvec.")
     parser.add_argument("--decode-steps", type=int, default=0, help="Greedy decode steps after prefill.")

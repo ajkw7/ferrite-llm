@@ -10,17 +10,66 @@ pub mod model;
 pub use buffer::GpuBuf;
 pub use error::CubeError;
 pub use kv_pool::CubeKvPool;
-pub use model::{CubeExecutor, CubeForwardInput, CubeLayerWeights, CubeModelParams, CubeWeight};
+pub use model::{
+    CubeExecutor, CubeForwardInput, CubeForwardProfile, CubeLayerWeights, CubeModelParams,
+    CubeWeight,
+};
 
 /// Initialize a CubeCL `wgpu` client on the default GPU device.
+/// Refuses software/CPU rasterizers (such as WARP or llvmpipe) and adapters
+/// that lack compute shader support.
 #[cfg(feature = "wgpu")]
 pub fn try_new_wgpu_client() -> Result<(cubecl::client::Client, String), CubeError> {
     use cubecl::device::{Device, WgpuDevice};
+    use cubecl::wgpu::wgpu;
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = block_on_future(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    }))
+    .map_err(|err| CubeError::NoDevice(format!("no wgpu adapter found: {err}")))?;
+    let info = adapter.get_info();
+    let flags = adapter.get_downlevel_capabilities().flags;
+    if !is_usable_wgpu_adapter(info.device_type, flags) {
+        return Err(CubeError::NoDevice(format!(
+            "refusing unusable/software wgpu adapter '{}' ({:?}, {:?})",
+            info.name, info.device_type, info.backend
+        )));
+    }
 
     let client = std::panic::catch_unwind(|| Device::Wgpu(WgpuDevice::default()).client())
         .map_err(|_| CubeError::NoDevice("failed to initialize wgpu device".to_string()))?;
-    let name = format!("cubecl-wgpu ({})", client.name());
+    let name = format!(
+        "cubecl-wgpu ({}, {:?}, {:?})",
+        info.name, info.device_type, info.backend
+    );
     Ok((client, name))
+}
+
+#[cfg(feature = "wgpu")]
+fn is_usable_wgpu_adapter(
+    device_type: cubecl::wgpu::wgpu::DeviceType,
+    flags: cubecl::wgpu::wgpu::DownlevelFlags,
+) -> bool {
+    device_type != cubecl::wgpu::wgpu::DeviceType::Cpu
+        && flags.contains(cubecl::wgpu::wgpu::DownlevelFlags::COMPUTE_SHADERS)
+}
+
+#[cfg(feature = "wgpu")]
+fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut pinned = std::pin::pin!(fut);
+    loop {
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
 }
 
 /// Initialize a CubeCL `cuda` client on CUDA device 0.
@@ -389,5 +438,20 @@ mod tests {
             check_paged_attention_for_client(client, name)?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn software_adapters_are_not_gpus() {
+        use cubecl::wgpu::wgpu;
+
+        let all = wgpu::DownlevelFlags::all();
+        assert!(is_usable_wgpu_adapter(wgpu::DeviceType::DiscreteGpu, all));
+        assert!(is_usable_wgpu_adapter(wgpu::DeviceType::IntegratedGpu, all));
+        assert!(!is_usable_wgpu_adapter(wgpu::DeviceType::Cpu, all));
+        assert!(!is_usable_wgpu_adapter(
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DownlevelFlags::empty()
+        ));
     }
 }

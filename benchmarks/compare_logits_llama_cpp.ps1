@@ -22,7 +22,7 @@ $PyScript = Join-Path $ScriptDir "compare_logits_llama_cpp.py"
 if ([string]::IsNullOrWhiteSpace($SmolLm2Gguf) -and [string]::IsNullOrWhiteSpace($Qwen25Gguf)) {
     Write-Host "No GGUF models provided. Usage:"
     Write-Host "  .\benchmarks\compare_logits_llama_cpp.ps1 -SmolLm2Gguf C:\path\to\smollm2.gguf -Qwen25Gguf C:\path\to\qwen2.5.gguf"
-    Write-Host "Optional flags: -LlamaCppBin <path> -SmolLm2RefLogits <json> -Qwen25RefLogits <json> -Backend scalar|avx2|wgpu|cubecl-wgpu|cubecl-cuda -OutFile <json>"
+    Write-Host "Optional flags: -LlamaCppBin <path> -SmolLm2RefLogits <json> -Qwen25RefLogits <json> -Backend scalar|avx2|cubecl-wgpu|cubecl-cuda -OutFile <json>"
     exit 0
 }
 

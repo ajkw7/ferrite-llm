@@ -13,8 +13,6 @@ path = "src/main.rs"
 
 [features]
 default = []
-# `--backend wgpu`
-wgpu-backend = ["ferrite-core/wgpu-backend"]
 # `--backend cubecl-wgpu`
 cubecl-wgpu = ["ferrite-core/cubecl-wgpu"]
 # `--backend cubecl-cuda`

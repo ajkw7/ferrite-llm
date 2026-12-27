@@ -30,9 +30,9 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
-      - name: Check wgpu backend
+      - name: Check cubecl-wgpu backend
         if: runner.os == 'Linux'
-        run: cargo check -p ferrite-core --features wgpu-backend
+        run: cargo check -p ferrite-core --features cubecl-wgpu
 
       - name: Benchmark smoke test
         if: runner.os == 'Linux'

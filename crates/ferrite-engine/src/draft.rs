@@ -203,6 +203,8 @@ impl DraftModel {
             let Some(mut logits) = self.feed(&mut seq.draft, token, pos, true) else {
                 break;
             };
+            // The target model cannot compute tokens that only the draft model has.
+            logits.truncate(tokenizer.vocab_size());
             let probs = sampling.probs(&mut logits, masker, tokenizer);
             token = sample_from_probs(&probs, &mut seq.rng);
             pos += 1;

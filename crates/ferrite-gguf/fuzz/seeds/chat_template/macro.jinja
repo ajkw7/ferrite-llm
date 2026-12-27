@@ -1,0 +1,1 @@
+{% macro show(x, depth=0) %}{% if depth < 3 %}{{ x | tojson }}{{ show([x, x], depth + 1) }}{% endif %}{% endmacro %}{% set ns = namespace(n=0) %}{% for i in range(3) %}{% set ns.n = ns.n + i ** 2 // 1 %}{% endfor %}{{ show({'a': [1, 2.5, none, true]}) }}{{ ns.n ~ 'x' * 3 }}

@@ -176,41 +176,15 @@ fn a_q4_k_m_model_gives_the_logits_of_its_f32_copy() -> Result<(), Box<dyn Error
     Ok(())
 }
 
-/// The GPU kernels against the reference decoder, one element at a time.
-#[cfg(feature = "wgpu-backend")]
-#[test]
-fn gpu_products_match_the_reference() -> Result<(), Box<dyn Error>> {
-    let Some(gpu) = ferrite_core::WgpuExecutor::try_new() else {
-        eprintln!("skipped: no GPU");
-        return Ok(());
-    };
-    for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
-        let (bytes, values) = vector(ty)?;
-        let n = values.len();
-        let identity: Vec<f32> = (0..n * n).map(|i| f32::from(i % (n + 1) == 0)).collect();
-        let tensor = gpu.upload(ty, &bytes, 1, n).ok_or("not uploaded")?;
-        let got = gpu
-            .matmul(&[&tensor], &identity)
-            .ok_or("no result")?
-            .remove(0);
-        assert_eq!(got.len(), n);
-        for (i, (g, w)) in got.iter().zip(&values).enumerate() {
-            assert!(
-                (g - w).abs() <= 1e-5 * w.abs().max(0.1),
-                "{ty} element {i}: {g} {w}"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// The `Q5_0` matrices stay on the CPU, all others go to the GPU.
-#[cfg(feature = "wgpu-backend")]
+/// Every matrix of a `Q4_K_M` model — including `Q5_0` — runs on the CubeCL GPU backend.
+#[cfg(feature = "cubecl-wgpu")]
 #[test]
 fn a_q4_k_m_model_works_on_the_gpu() -> Result<(), Box<dyn Error>> {
     let (packed, plain) = q4_k_m_pair()?;
-    let model = match LlamaModel::from_gguf(packed, ComputeBackend::Wgpu, 2) {
-        Err(ferrite_core::CoreError::NoGpu) => {
+    let model = match LlamaModel::from_gguf(packed, ComputeBackend::CubeclWgpu, 2) {
+        Err(ferrite_core::CoreError::Cube(ferrite_core::ferrite_cubecl::CubeError::NoDevice(
+            _,
+        ))) => {
             eprintln!("skipped: no GPU");
             return Ok(());
         }
@@ -218,7 +192,7 @@ fn a_q4_k_m_model_works_on_the_gpu() -> Result<(), Box<dyn Error>> {
     };
     let layers = model.config().n_layers;
     let counts = model.gpu().map(|(_, on_gpu, total)| (on_gpu, total));
-    assert_eq!(counts, Some((layers * 6 + 1, layers * 7 + 1)));
+    assert_eq!(counts, Some((layers * 7 + 1, layers * 7 + 1)));
     let (got, want) = (
         model_logits(&model)?,
         logits(plain, ComputeBackend::Scalar)?,
